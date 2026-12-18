@@ -53,17 +53,25 @@ dev_dependencies:
 
   flutter_lints: ^6.0.0
 
-# Linux 内嵌渲染修复（media-kit/media-kit#1466，修复 #1404）：原版 media_kit_video
-# 2.0.1 在 Flutter 3.38+ 的 Linux 平台线程上取不到 EGL 上下文。本 override 指向自建
-# 最小 fork：只保留 Linux 侧改动，删掉了 macOS/iOS 的 Package.swift。留着它们会让
-# Flutter 3.47 改走 SPM，兄弟目录探测失败后编进空 stub，Darwin 端整个视频黑屏。
-# ref 锁自建 fork 的 commit；改动后务必核对各平台产物（见 tool/verify_darwin_video_plugin.py）。
+# media_kit 三件套统一指向同一 fork 分支：含 Windows D3D11 渲染（libmpv 0.42）
+# 与原 Linux/Darwin 修复。三个包必须同源，否则 render_d3d11.h / disposeRequested
+# 等 API 缺失会导致编译失败。
 dependency_overrides:
+  media_kit:
+    git:
+      url: https://github.com/jsjllymxbl/media-kit.git
+      ref: "feat/windows-d3d11-render"
+      path: media_kit
   media_kit_video:
     git:
-      url: https://github.com/Sxuan-Coder/media-kit.git
-      ref: "fb84e957ac732182b86d94676b5c4f91c8218811"
+      url: https://github.com/jsjllymxbl/media-kit.git
+      ref: "feat/windows-d3d11-render"
       path: media_kit_video
+  media_kit_libs_windows_video:
+    git:
+      url: https://github.com/jsjllymxbl/media-kit.git
+      ref: "feat/windows-d3d11-render"
+      path: libs/windows/media_kit_libs_windows_video
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

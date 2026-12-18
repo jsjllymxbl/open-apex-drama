@@ -384,10 +384,11 @@ packages:
   media_kit:
     dependency: "direct main"
     description:
-      name: media_kit
-      sha256: ae9e79597500c7ad6083a3c7b7b7544ddabfceacce7ae5c9709b0ec16a5d6643
-      url: "https://pub.flutter-io.cn"
-    source: hosted
+      path: media_kit
+      ref: "feat/windows-d3d11-render"
+      resolved-ref: "5d0c916947ca84ef1fc6eb72e88732f7b588dd43"
+      url: "https://github.com/jsjllymxbl/media-kit.git"
+    source: git
     version: "1.2.6"
   media_kit_libs_android_video:
     dependency: "direct main"
@@ -424,18 +425,19 @@ packages:
   media_kit_libs_windows_video:
     dependency: "direct main"
     description:
-      name: media_kit_libs_windows_video
-      sha256: dff76da2778729ab650229e6b4ec6ec111eb5151431002cbd7ea304ff1f112ab
-      url: "https://pub.flutter-io.cn"
-    source: hosted
-    version: "1.0.11"
+      path: "libs/windows/media_kit_libs_windows_video"
+      ref: "feat/windows-d3d11-render"
+      resolved-ref: "5d0c916947ca84ef1fc6eb72e88732f7b588dd43"
+      url: "https://github.com/jsjllymxbl/media-kit.git"
+    source: git
+    version: "1.0.12"
   media_kit_video:
     dependency: "direct main"
     description:
       path: media_kit_video
-      ref: fb84e957ac732182b86d94676b5c4f91c8218811
-      resolved-ref: fb84e957ac732182b86d94676b5c4f91c8218811
-      url: "https://github.com/Sxuan-Coder/media-kit.git"
+      ref: "feat/windows-d3d11-render"
+      resolved-ref: "5d0c916947ca84ef1fc6eb72e88732f7b588dd43"
+      url: "https://github.com/jsjllymxbl/media-kit.git"
     source: git
     version: "2.0.1"
   meta:
