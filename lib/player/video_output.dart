@@ -72,14 +72,14 @@ VideoControllerConfiguration videoOutputConfiguration(VideoOutputMode mode) {
         hwdec: 'auto-safe',
       );
     case VideoOutputMode.texture:
-      // Windows / Linux 保持关闭：当初为排查 ANGLE/D3D11 路径死锁做的决断实验。
-      // Darwin（iOS / macOS）不能沿用：原生侧会退到 TextureSW，走 mpv 软件
-      // render API，每帧转成 bgr0 后由 CPU 拷进 CVPixelBuffer，1080p 播放时
-      // CPU 飙升、机身严重发热（issue #125）。Darwin 走默认的 TextureHW。
+      // Windows 使用 D3D11 渲染后端，降低CPU占用（hwdec=auto 优先 d3d11va）。
+      // Darwin 使用 OpenGL 渲染后端，解决高 CPU 占用发热（issue #125）。
+      // Linux 保持软件渲染。
       return VideoControllerConfiguration(
         enableHardwareAcceleration:
             defaultTargetPlatform == TargetPlatform.iOS ||
-            defaultTargetPlatform == TargetPlatform.macOS,
+            defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows,
       );
   }
 }

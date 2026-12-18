@@ -5,10 +5,11 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   tearDown(() => debugDefaultTargetPlatformOverride = null);
 
-  test('texture 在 Darwin 启用硬件加速，Windows/Linux 保持关闭', () {
+  test('texture 在 Darwin/Windows 启用硬件加速，Linux 保持关闭', () {
     for (final TargetPlatform platform in <TargetPlatform>[
       TargetPlatform.iOS,
       TargetPlatform.macOS,
+      TargetPlatform.windows,
     ]) {
       debugDefaultTargetPlatformOverride = platform;
       expect(
@@ -18,17 +19,12 @@ void main() {
         true,
       );
     }
-    for (final TargetPlatform platform in <TargetPlatform>[
-      TargetPlatform.windows,
-      TargetPlatform.linux,
-    ]) {
-      debugDefaultTargetPlatformOverride = platform;
-      expect(
-        videoOutputConfiguration(
-          VideoOutputMode.texture,
-        ).enableHardwareAcceleration,
-        false,
-      );
-    }
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    expect(
+      videoOutputConfiguration(
+        VideoOutputMode.texture,
+      ).enableHardwareAcceleration,
+      false,
+    );
   });
 }
