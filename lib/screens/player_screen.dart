@@ -531,7 +531,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  /// 控制层自动隐藏延时：桌面鼠标静置 3 秒；移动端全屏 2 秒。
+  /// 控制层自动隐藏延时：桌面 3 秒；移动端 2 秒。
   static const Duration _controlsAutoHideDelay = Duration(seconds: 3);
   static const Duration _mobileControlsAutoHideDelay = Duration(seconds: 2);
   Timer? _controlsHideTimer;
@@ -548,7 +548,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       !_scrubbing &&
       _miniSeekPreview == null &&
       _activePointers.isEmpty &&
-      !(_desktopFullscreen && _overControls) &&
       _playerRouteCurrent &&
       !_controlsLocked;
 
@@ -621,26 +620,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 指针是否停在解锁角标上：停住时不再计时隐藏，否则刚要点的按钮会自己消失。
   bool _unlockHovered = false;
-  bool _overControls = false;
   bool _playerRouteCurrent = true;
 
   bool get _desktopFullscreen =>
       _isWindowFullscreenPlatform && _isFullscreen && !_miniPlayer;
-
-  Widget _controlHover(Widget child) {
-    if (!_desktopFullscreen) return child;
-    return MouseRegion(
-      onEnter: (_) {
-        _overControls = true;
-        _controlsHideTimer?.cancel();
-      },
-      onExit: (_) {
-        _overControls = false;
-        _scheduleControlsHide();
-      },
-      child: child,
-    );
-  }
 
   void _showWindowsUnlock() {
     if (!_unlockVisible) setState(() => _unlockVisible = true);
@@ -884,7 +867,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _controlsLocked = locking;
       // 角标可能在建/销毁时被指针「压着」，重置悬停态避免状态卡住。
       _unlockHovered = false;
-      _overControls = false;
     });
     if (locking) {
       _activePointers.clear();
@@ -2560,7 +2542,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Future<void> _toggleFullscreen() async {
     if (_miniPlayer || _windowBusy) return;
     final bool fullscreen = !_isFullscreen;
-    _overControls = false;
     setState(() => _isFullscreen = fullscreen);
     if (_isWindowFullscreenPlatform) {
       _windowBusy = true;
@@ -2577,11 +2558,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _windowBusy = false;
       }
       if (!mounted) return;
-      if (fullscreen) {
-        _scheduleControlsHide();
-      } else {
-        _showControls(autoHide: false);
-      }
+      // 桌面进入/退出全屏都重新展示控制栏并重置计时：播放中按空闲超时
+      // 隐藏，暂停时常显。
+      _showControls();
       return;
     }
     if (fullscreen) {
@@ -3949,7 +3928,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // 竖屏胶囊容器：半透明深底 + 细描边，让按钮组在画面上是一个
     // 悬浮工具条而不是散落的大字按钮；横屏（compact=false）保持原样。
     if (!compact) {
-      return _controlHover(rail);
+      return rail;
     }
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -4414,7 +4393,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                 children: <Widget>[
                                   Align(
                                     alignment: Alignment.topCenter,
-                                    child: _controlHover(_PlayerTopBar(
+                                    child: _PlayerTopBar(
                                       drama: drama,
                                       episodeNumber: _episode,
                                       qualityLabel:
@@ -4440,7 +4419,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                       downloadTooltip: _downloadLabelNow.isEmpty
                                           ? '下载本集'
                                           : _downloadLabelNow,
-                                    )),
+                                    ),
                                   ),
                                   // 播放锁与 Windows 缓存开关放在顶栏下方。
                                   if (_lockAvailable)
@@ -4451,7 +4430,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                           left: 8,
                                           top: 52,
                                         ),
-                                        child: _controlHover(Row(
+                                        child: Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
                                             _GlassSquareButton(
@@ -4471,12 +4450,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                                 onPressed: _toggleWindowsPreload,
                                               ),
                                           ],
-                                        )),
+                                        ),
                                       ),
                                     ),
                                   Align(
                                     alignment: Alignment.bottomCenter,
-                                    child: _controlHover(Column(
+                                    child: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: <Widget>[
                                         if (_player != null)
@@ -4606,7 +4585,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                           ),
                                         ],
                                       ],
-                                    )),
+                                    ),
                                   ),
                                 ],
                               ),

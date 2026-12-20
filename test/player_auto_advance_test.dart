@@ -135,6 +135,11 @@ void main() {
     expect(cursor(), isNot(SystemMouseCursors.none));
     await mouse.moveTo(tester.getCenter(find.byTooltip('退出全屏').first));
     await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 0, reason: '鼠标停在控制栏上不动，超时也应隐藏');
+    expect(cursor(), SystemMouseCursors.none);
+    // 移动鼠标重新唤出控制栏后，按钮仍可正常点击。
+    await mouse.moveTo(tester.getCenter(find.byTooltip('清晰度').first));
+    await tester.pump();
     expect(controlsOpacity(tester), 1);
     await tester.tap(find.byTooltip('清晰度').first);
     await tester.pumpAndSettle();
@@ -164,6 +169,75 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 4));
     expect(cursor(), SystemMouseCursors.none);
+  }, variant: TargetPlatformVariant({
+    TargetPlatform.windows,
+    TargetPlatform.macOS,
+    TargetPlatform.linux,
+  }));
+
+  testWidgets('触屏点按全屏按钮后控制层超时自动隐藏', (tester) async {
+    const channel = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => true);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await pumpPlayer(tester);
+    await created.single.play();
+    await tester.pump();
+    // tester.tap 默认使用触屏指针，模拟触屏点按底部全屏按钮。
+    await tester.tap(find.byTooltip('全屏').first);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('退出全屏'), findsWidgets);
+
+    // 合成鼠标停在控制栏区域不动，不应冻结自动隐藏计时。
+    final Offset position = tester.getCenter(find.byTooltip('退出全屏').first);
+    final TestGesture mouse = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.addPointer(location: position - const Offset(4, 0));
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(position);
+    await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 0);
+  }, variant: TargetPlatformVariant({
+    TargetPlatform.windows,
+    TargetPlatform.macOS,
+    TargetPlatform.linux,
+  }));
+
+  testWidgets('按住画面超过自动隐藏时间时控制层不隐藏', (tester) async {
+    await pumpPlayer(tester);
+    await created.single.play();
+    await tester.pump();
+    expect(controlsOpacity(tester), 1);
+
+    final TestGesture gesture = await tester.startGesture(
+      const Offset(640, 300),
+    );
+    await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 1, reason: '按压期间不自动隐藏控制层');
+    await gesture.cancel();
+    await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 0, reason: '松手/取消后恢复自动隐藏');
+  });
+
+  testWidgets('桌面播放中退出全屏后控制层仍会超时隐藏', (tester) async {
+    const channel = MethodChannel('window_manager');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => true);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await pumpPlayer(tester);
+    await created.single.play();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 0);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(controlsOpacity(tester), 1);
+    await tester.pump(const Duration(seconds: 4));
+    expect(controlsOpacity(tester), 0);
   }, variant: TargetPlatformVariant({
     TargetPlatform.windows,
     TargetPlatform.macOS,
