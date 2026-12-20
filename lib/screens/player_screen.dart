@@ -536,6 +536,61 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const Duration _mobileControlsAutoHideDelay = Duration(seconds: 2);
   Timer? _controlsHideTimer;
 
+  /// 当前是否满足控制层自动隐藏前提。
+  ///
+  /// 只判断状态，不关心计时器是否已经启动。
+  bool get _canAutoHideControls =>
+      _controlsVisible &&
+      _playing &&
+      !_scrubbing &&
+      _miniSeekPreview == null &&
+      !(_desktopFullscreen && _overControls) &&
+      (_playerRouteCurrent || !_desktopFullscreen) &&
+      !_controlsLocked;
+
+  void _cancelControlsHide() {
+    _controlsHideTimer?.cancel();
+    _controlsHideTimer = null;
+  }
+
+  /// 安排控制层自动隐藏。
+  ///
+  /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
+  /// 暂停、按住/拖动、弹层打开等状态不隐藏，见 [_canAutoHideControls]。
+  void _scheduleControlsHide() {
+    _cancelControlsHide();
+    if (!_canAutoHideControls) return;
+    final bool mobile = _isMobilePlatform;
+    final Duration delay = mobile
+        ? _mobileControlsAutoHideDelay
+        : _controlsAutoHideDelay;
+    _controlsHideTimer = Timer(delay, () {
+      _controlsHideTimer = null;
+      // 暂停中不自动隐藏；正在拖动进度也不隐藏。
+      if (mounted && _canAutoHideControls) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _showControls({bool autoHide = true}) {
+    if (!_controlsVisible) {
+      setState(() => _controlsVisible = true);
+    }
+    if (autoHide) {
+      _scheduleControlsHide();
+    } else {
+      _cancelControlsHide();
+    }
+  }
+
+  void _hideControlsNow() {
+    _cancelControlsHide();
+    if (_controlsVisible) {
+      setState(() => _controlsVisible = false);
+    }
+  }
+
   /// 片尾暂停的「补弹」计时：media_kit 播完先发 playing(false)，此刻还不能
   /// 确定是播完还是用户暂停。先压 350ms，completed 一到就取消；真不是播完
   /// （例如拖到片尾后手动暂停）再把控制层放出来。
@@ -709,30 +764,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (_isWindowsPlatform) _showWindowsUnlock();
       return;
     }
-    if (!_controlsVisible) {
-      setState(() => _controlsVisible = true);
-    }
-    _scheduleControlsHide();
-  }
-
-  /// 安排控制层自动隐藏。
-  ///
-  /// 移动端与桌面统一：播放中 2 秒（桌面 3 秒）后隐藏；
-  /// 暂停时常显（见 [_onPlayingChanged]），拖进度中不隐藏（见定时器回调）。
-  void _scheduleControlsHide() {
-    _controlsHideTimer?.cancel();
-    if (_desktopFullscreen && (_overControls || !_playerRouteCurrent)) return;
-    final bool mobile = _isMobilePlatform;
-    final Duration delay = mobile
-        ? _mobileControlsAutoHideDelay
-        : _controlsAutoHideDelay;
-    _controlsHideTimer = Timer(delay, () {
-      // 暂停中不自动隐藏；正在拖动进度也不隐藏。
-      if (mounted && _playing && !_scrubbing &&
-          _miniSeekPreview == null && _controlsVisible) {
-        setState(() => _controlsVisible = false);
-      }
-    });
+    _showControls();
   }
 
   /// 片尾暂停的补弹：先压一小会儿，等 completed 确认是否进入自动连播。
@@ -746,9 +778,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || _playing || _autoAdvanceTransition) {
         return;
       }
-      if (!_controlsVisible) {
-        setState(() => _controlsVisible = true);
-      }
+      _showControls(autoHide: false);
     });
   }
 
@@ -819,17 +849,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (_isWideLayout) {
-      setState(() => _controlsVisible = !_controlsVisible);
       if (_controlsVisible) {
-        _scheduleControlsHide();
+        _hideControlsNow();
       } else {
-        _controlsHideTimer?.cancel();
+        _showControls();
       }
       return;
     }
-    if (!_controlsVisible) {
-      setState(() => _controlsVisible = true);
-    }
+    _showControls(autoHide: false);
     _togglePlay();
   }
 
@@ -848,20 +875,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// Windows 的解锁按钮随鼠标活动短暂显示。
   void _toggleLock() {
     _unlockHideTimer?.cancel();
+    final bool locking = !_controlsLocked;
     setState(() {
-      _controlsLocked = !_controlsLocked;
+      _controlsLocked = locking;
       // 角标可能在建/销毁时被指针「压着」，重置悬停态避免状态卡住。
       _unlockHovered = false;
       _overControls = false;
-      if (_controlsLocked) {
-        _controlsVisible = false;
-        _controlsHideTimer?.cancel();
-      } else if (_isWindowsPlatform) {
-        _controlsVisible = true;
-        _scheduleControlsHide();
-      }
     });
-    if (_isWindowsPlatform && _controlsLocked) _showWindowsUnlock();
+    if (locking) {
+      _hideControlsNow();
+    } else if (_isWindowsPlatform) {
+      _showControls();
+    }
+    if (_isWindowsPlatform && locking) _showWindowsUnlock();
   }
 
   /// 本集是否已经播到片尾。
@@ -977,7 +1003,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     } else {
       // 暂停时常显，方便操作面板；但片尾自动连播不是用户暂停，控制层
       // 必须保持收起，否则每次切集都会弹出标题栏和进度条。
-      _controlsHideTimer?.cancel();
+      _cancelControlsHide();
       final bool suppress = shouldSuppressPauseControls(
         autoPlay: _autoPlay,
         sleepTimerStopsAtEpisodeEnd: _sleepTimer.stopsAtEpisodeEnd,
@@ -993,9 +1019,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       } else {
         _pendingControlsReveal?.cancel();
         _pendingControlsReveal = null;
-        if (mounted && !_controlsVisible) {
-          setState(() => _controlsVisible = true);
-        }
+        _showControls(autoHide: false);
       }
     }
     // 播放/暂停切换必须重建：中央暂停浮标的透明度读的是 [_playing]，
@@ -1015,8 +1039,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_playerRouteCurrent != current) {
       _playerRouteCurrent = current;
       if (_desktopFullscreen) {
-        _controlsVisible = true;
-        _scheduleControlsHide();
+        _showControls();
       }
     }
   }
@@ -1283,7 +1306,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _arrowRightHoldTimer?.cancel();
-    _controlsHideTimer?.cancel();
+    _cancelControlsHide();
     _pendingControlsReveal?.cancel();
     _autoAdvanceTimeout?.cancel();
     _lastFrame?.dispose();
@@ -2129,7 +2152,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 旧进度条与下一集集号在同一帧里闪一下。
   void _beginAutoAdvance() {
     _autoAdvanceTransition = true;
-    _controlsHideTimer?.cancel();
+    _cancelControlsHide();
     _pendingControlsReveal?.cancel();
     _pendingControlsReveal = null;
     // 解析挂住 / bytevc2 重试时不能一直“冻结帧 + 无控件 + 无加载圈”。
@@ -2149,7 +2172,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _freezeFrame = null;
       _lastFrame?.dispose();
       _lastFrame = null;
-      setState(() => _controlsVisible = false);
+      _hideControlsNow();
       _promotePreload();
       return;
     }
@@ -2157,7 +2180,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _freezeFrame?.dispose();
     _freezeFrame = _lastFrame;
     _lastFrame = null;
-    setState(() => _controlsVisible = false);
+    _hideControlsNow();
     if (!_onEpisodeCompleted()) {
       _endAutoAdvanceTransition(revealControls: true);
       setState(() {});
@@ -2546,10 +2569,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (fullscreen) {
         _scheduleControlsHide();
       } else {
-        _controlsHideTimer?.cancel();
-        if (mounted && !_controlsVisible) {
-          setState(() => _controlsVisible = true);
-        }
+        _showControls(autoHide: false);
       }
       return;
     }
@@ -2563,10 +2583,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _scheduleControlsHide();
     } else {
       // 退出全屏回到竖屏：取消计时并保证控制层可见。
-      _controlsHideTimer?.cancel();
-      if (mounted && !_controlsVisible) {
-        setState(() => _controlsVisible = true);
-      }
+      _showControls(autoHide: false);
       SystemChrome.setPreferredOrientations(<DeviceOrientation>[
         DeviceOrientation.portraitUp,
       ]);
@@ -3649,8 +3666,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _openedSeriesId = _seriesId;
       _openedEpisode = nextEpisode;
       _autoAdvanceTransition = false;
-      _controlsVisible = false;
     });
+    _hideControlsNow();
     _listenCompleted(nextPlayer);
     _observeProgress(nextPlayer);
     unawaited(_persistProgress(force: true));
