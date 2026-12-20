@@ -536,6 +536,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   static const Duration _mobileControlsAutoHideDelay = Duration(seconds: 2);
   Timer? _controlsHideTimer;
 
+  /// 当前按下的指针：按住按钮、拖动滑块期间不自动隐藏控制层。
+  final Set<int> _activePointers = <int>{};
+
   /// 当前是否满足控制层自动隐藏前提。
   ///
   /// 只判断状态，不关心计时器是否已经启动。
@@ -544,8 +547,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _playing &&
       !_scrubbing &&
       _miniSeekPreview == null &&
+      _activePointers.isEmpty &&
       !(_desktopFullscreen && _overControls) &&
-      (_playerRouteCurrent || !_desktopFullscreen) &&
+      _playerRouteCurrent &&
       !_controlsLocked;
 
   void _cancelControlsHide() {
@@ -883,6 +887,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _overControls = false;
     });
     if (locking) {
+      _activePointers.clear();
       _hideControlsNow();
     } else if (_isWindowsPlatform) {
       _showControls();
@@ -1038,8 +1043,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final current = _route?.isCurrent ?? true;
     if (_playerRouteCurrent != current) {
       _playerRouteCurrent = current;
-      if (_desktopFullscreen) {
+      if (!current) {
+        _activePointers.clear();
+        _cancelControlsHide();
+      } else if (_desktopFullscreen) {
         _showControls();
+      } else {
+        _scheduleControlsHide();
       }
     }
   }
@@ -1306,6 +1316,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _arrowRightHoldTimer?.cancel();
+    _activePointers.clear();
     _cancelControlsHide();
     _pendingControlsReveal?.cancel();
     _autoAdvanceTimeout?.cancel();
@@ -3729,6 +3740,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _scrubbing = true;
+    _cancelControlsHide();
     _scrubTarget = player.state.position;
     setState(() {});
   }
@@ -3881,8 +3893,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             value: fraction,
                             semanticFormatterCallback: (value) =>
                                 _formatDuration(total * value),
-                            onChangeStart: (value) =>
-                                setState(() => _miniSeekPreview = value),
+                            onChangeStart: (value) {
+                              _cancelControlsHide();
+                              setState(() => _miniSeekPreview = value);
+                            },
                             onChanged: total > Duration.zero
                                 ? (value) =>
                                       setState(() => _miniSeekPreview = value)
@@ -4191,13 +4205,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   onPointerSignal: _handleWheelSignal,
                   onPointerDown: (PointerDownEvent event) {
                     _pointerStart = event.position;
-                    // 任意点击（含控制栏按钮）都刷新自动隐藏计时，
-                    // 避免操作后控制层一直挂着不隐藏。
-                    if (_controlsVisible) {
-                      _scheduleControlsHide();
-                    }
+                    _activePointers.add(event.pointer);
+                    // 按住任意控件（含控制栏按钮）期间先停表，
+                    // 松手后再恢复自动隐藏计时。
+                    _scheduleControlsHide();
                   },
                   onPointerUp: (PointerUpEvent event) {
+                    _activePointers.remove(event.pointer);
+                    _scheduleControlsHide();
                     final Offset? start = _pointerStart;
                     _pointerStart = null;
                     if (_controlsLocked) {
@@ -4219,6 +4234,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         _playPrevious();
                       }
                     }
+                  },
+                  onPointerCancel: (PointerCancelEvent event) {
+                    _activePointers.remove(event.pointer);
+                    _pointerStart = null;
+                    _scheduleControlsHide();
                   },
                   child: Stack(
                     fit: StackFit.expand,
