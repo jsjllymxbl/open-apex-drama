@@ -395,5 +395,57 @@ void main() {
       runtime.dispose();
       await player.dispose();
     });
+
+    test('硬件 VPP 被 mpv 旁路时回退', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+        bridgeFactory: (_) => bridge,
+        onFallback: fallbacks.add,
+      );
+      final _LogFakePlatformPlayer platform = _LogFakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.rtxVsr,
+        tier: SuperResolutionTier.performance,
+      );
+      await _waitFor(() => (bridge.props['vf'] ?? '').contains('d3d11vpp'));
+      platform.emitLog('error', 'disabling filter @apex_sr: not supported');
+      await _waitFor(() => fallbacks.length == 1);
+      expect(fallbacks.single, contains('硬件超分不可用'));
+      expect(bridge.props['vf'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('硬件 VPP 运行时创建/Blt 失败也回退普通播放', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+        bridgeFactory: (_) => bridge,
+        onFallback: fallbacks.add,
+      );
+      final _LogFakePlatformPlayer platform = _LogFakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.rtxVsr,
+        tier: SuperResolutionTier.performance,
+      );
+      await _waitFor(() => (bridge.props['vf'] ?? '').contains('d3d11vpp'));
+      platform.emitLog('error', 'Failed to create D3D11 video processor.');
+      await _waitFor(() => fallbacks.length == 1);
+      expect(fallbacks.single, contains('硬件超分不可用'));
+      expect(bridge.props['vf'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
   });
 }

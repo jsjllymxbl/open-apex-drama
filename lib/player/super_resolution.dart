@@ -558,10 +558,29 @@ class SuperResolutionRuntime {
     // 拆除旧管线前停止按旧模式匹配错误日志，避免迟到日志误杀新选择。
     _appliedMode = SuperResolutionMode.off;
 
-    if (mode == SuperResolutionMode.off) {
+    if (mode == SuperResolutionMode.off || mode.isHardware) {
       await _cleanMpv(bridge, controller);
       if (_disposed || gen != _generation) return false;
-      _appliedMode = SuperResolutionMode.off;
+      if (mode == SuperResolutionMode.off) {
+        _appliedMode = SuperResolutionMode.off;
+        return true;
+      }
+      final String? filter = buildD3d11VppFilter(mode, tier);
+      if (filter == null) return false;
+      // 先标记生效中，滤镜初始化失败的首条 error 日志才能触发回退。
+      _appliedMode = mode;
+      if (_disposed || gen != _generation) return false;
+      await bridge.command(<String>[
+        'no-osd',
+        'vf',
+        'append',
+        '@$_filterLabel:$filter',
+      ]);
+      if (_disposed || gen != _generation) return false;
+      final String vf = await bridge.getProperty('vf');
+      if (!vf.contains('d3d11vpp')) {
+        throw StateError('d3d11vpp 未出现在 vf 中');
+      }
       return true;
     }
     return false;
@@ -624,8 +643,15 @@ class SuperResolutionRuntime {
         _scheduleFallback('超分辨率加载失败，已回退普通播放');
       }
     } else if (_appliedMode.isHardware) {
-      if (lower.contains('disabling filter') &&
-          (lower.contains(_filterLabel) || lower.contains('d3d11vpp'))) {
+      final bool filterDisabled =
+          lower.contains('disabling filter') &&
+          (lower.contains(_filterLabel) || lower.contains('d3d11vpp'));
+      final bool runtimeFailed =
+          lower.contains('failed to create d3d11 video processor') ||
+          lower.contains('videoprocessorblt failed') ||
+          lower.contains('could not create id3d11videoprocessoroutputview') ||
+          lower.contains('failed to create hw pool');
+      if (filterDisabled || runtimeFailed) {
         _scheduleFallback('硬件超分不可用，已回退普通播放');
       }
     }
