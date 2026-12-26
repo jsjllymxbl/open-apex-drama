@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:apexduanju/player/shader_precompile.dart';
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,36 @@ void main() {
       );
       expect(result.success, isFalse);
       expect(result.error, contains('暂不支持'));
+    });
+
+    test('Windows 平台选择 Windows 后端', () {
+      expect(
+        shaderPrecompileBackendForPlatform(TargetPlatform.windows),
+        isA<WindowsShaderPrecompileBackend>(),
+      );
+    });
+
+    test('其他非 Windows 平台选择不支持后端', () async {
+      for (final TargetPlatform platform in <TargetPlatform>[
+        TargetPlatform.linux,
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      ]) {
+        final ShaderPrecompileBackend backend =
+            shaderPrecompileBackendForPlatform(platform);
+        expect(backend, isA<UnsupportedShaderPrecompileBackend>());
+        final ShaderPrecompileResult result = await backend.compile(
+          const ShaderPrecompileRequest(
+            shaderPaths: <String>['C:/shaders/ArtCNN_C4F16.glsl'],
+            cacheDir: 'C:/cache',
+            media: 'C:/video.mp4',
+            width: 1280,
+            height: 720,
+          ),
+        );
+        expect(result.success, isFalse);
+        expect(result.error, contains('暂不支持'));
+      }
     });
   });
 
@@ -89,6 +120,86 @@ void main() {
         ).validate(),
         isNotNull,
       );
+    });
+  });
+
+  group('Windows 选项与结果', () {
+    test('选项与主播放器对齐，extraOptions 可覆盖', () {
+      const ShaderPrecompileRequest request = ShaderPrecompileRequest(
+        shaderPaths: <String>['C:/a.glsl', 'C:/b.glsl'],
+        cacheDir: 'C:/cache',
+        media: 'C:/video.mp4',
+        width: 1280,
+        height: 720,
+        hwdec: 'auto-safe',
+        extraOptions: <String, String>{'dither': 'yes'},
+      );
+      final Map<String, String> options = buildWindowsShaderPrecompileOptions(
+        request,
+      );
+      expect(options['vo'], 'libmpv');
+      expect(options['gpu-api'], 'd3d11');
+      expect(options['hwdec'], 'auto-safe');
+      expect(options['gpu-shader-cache'], 'yes');
+      expect(options['gpu-shader-cache-dir'], 'C:/cache');
+      expect(options['glsl-shaders'], 'C:/a.glsl;C:/b.glsl');
+      expect(options['dither'], 'yes');
+    });
+
+    test('请求头映射为 http-header-fields，空请求头不写该选项', () {
+      const ShaderPrecompileRequest withHeaders = ShaderPrecompileRequest(
+        shaderPaths: <String>['C:/a.glsl'],
+        cacheDir: 'C:/cache',
+        media: 'https://example.com/v.mp4',
+        width: 1280,
+        height: 720,
+        headers: <String, String>{'User-Agent': 'ApexTest', 'X-Token': 'abc'},
+      );
+      final Map<String, String> options = buildWindowsShaderPrecompileOptions(
+        withHeaders,
+      );
+      expect(
+        options['http-header-fields'],
+        'User-Agent: ApexTest,X-Token: abc',
+      );
+      const ShaderPrecompileRequest noHeaders = ShaderPrecompileRequest(
+        shaderPaths: <String>['C:/a.glsl'],
+        cacheDir: 'C:/cache',
+        media: 'https://example.com/v.mp4',
+        width: 1280,
+        height: 720,
+      );
+      expect(
+        buildWindowsShaderPrecompileOptions(noHeaders)
+            .containsKey('http-header-fields'),
+        isFalse,
+      );
+    });
+
+    test('失败结果字段一致', () {
+      const ShaderPrecompileResult result = ShaderPrecompileResult.failure(
+        'boom',
+        elapsed: Duration(milliseconds: 12),
+      );
+      expect(result.success, isFalse);
+      expect(result.cacheWarmed, isFalse);
+      expect(result.error, 'boom');
+      expect(result.elapsed, const Duration(milliseconds: 12));
+    });
+
+    test('非法请求不启动 isolate，直接返回失败', () async {
+      final ShaderPrecompileResult result =
+          await const WindowsShaderPrecompileBackend().compile(
+            const ShaderPrecompileRequest(
+              shaderPaths: <String>[],
+              cacheDir: 'C:/cache',
+              media: 'C:/video.mp4',
+              width: 1280,
+              height: 720,
+            ),
+          );
+      expect(result.success, isFalse);
+      expect(result.error, isNotNull);
     });
   });
 
@@ -261,6 +372,46 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(results, isEmpty);
     });
+  });
+
+  group('Windows 后台 isolate 集成', () {
+    final String? libmpv = Platform.environment['APEX_TEST_LIBMPV'];
+    final String? media = Platform.environment['APEX_TEST_MEDIA'];
+    final String? shader = Platform.environment['APEX_TEST_SHADER'];
+    final String? cacheDir = Platform.environment['APEX_TEST_CACHE'];
+    final bool canRun =
+        Platform.isWindows &&
+        libmpv != null &&
+        media != null &&
+        shader != null &&
+        cacheDir != null;
+
+    test(
+      '后台 isolate 编译 ArtCNN 并写入 mpv 缓存',
+      () async {
+        final ShaderPrecompileResult result =
+            await const WindowsShaderPrecompileBackend().compile(
+              ShaderPrecompileRequest(
+                shaderPaths: <String>[shader!],
+                cacheDir: cacheDir!,
+                media: media!,
+                width: 1280,
+                height: 720,
+                libmpvPath: libmpv!,
+                timeout: const Duration(seconds: 120),
+              ),
+            );
+        expect(result.success, isTrue, reason: result.error);
+        expect(result.cacheWarmed, isTrue);
+        final List<File> cacheFiles = Directory(cacheDir)
+            .listSync()
+            .whereType<File>()
+            .toList();
+        expect(cacheFiles, isNotEmpty);
+      },
+      skip: canRun ? false : '需要 APEX_TEST_LIBMPV/MEDIA/SHADER/CACHE 环境变量',
+      timeout: const Timeout(Duration(minutes: 3)),
+    );
   });
 }
 
