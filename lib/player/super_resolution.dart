@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// 指定平台可用的超分模式（含硬件 VPP 与 GLSL 着色器）。
@@ -280,4 +283,391 @@ Future<String> prepareSuperResolutionShaders(List<String> assetNames) async {
     await file.writeAsBytes(bytes, flush: true);
   }
   return target.path;
+}
+
+abstract class SuperResolutionMpvBridge {
+  Future<void> waitReady();
+  Future<void> command(List<String> args);
+  Future<String> getProperty(String property);
+}
+
+class _NativeSuperResolutionBridge implements SuperResolutionMpvBridge {
+  _NativeSuperResolutionBridge(this._native);
+
+  final NativePlayer _native;
+
+  @override
+  Future<void> waitReady() async {
+    await _native.waitForPlayerInitialization;
+    await _native.waitForVideoControllerInitializationIfAttached;
+  }
+
+  @override
+  Future<void> command(List<String> args) => _native.command(args);
+
+  @override
+  Future<String> getProperty(String property) => _native.getProperty(property);
+}
+
+typedef SuperResolutionBridgeFactory = SuperResolutionMpvBridge? Function(
+  Player player,
+);
+typedef TextureSizeSetter = Future<void> Function(
+  VideoController? controller,
+  int? width,
+  int? height,
+);
+
+Future<void> _defaultTextureSizeSetter(
+  VideoController? controller,
+  int? width,
+  int? height,
+) => controller?.setSize(width: width, height: height) ?? Future<void>.value();
+
+SuperResolutionMpvBridge? _defaultBridgeFactory(Player player) {
+  if (!superResolutionSupported) return null;
+  final platform = player.platform;
+  if (platform is! NativePlayer) return null;
+  return _NativeSuperResolutionBridge(platform);
+}
+
+/// 绑定当前主播放器的超分运行时。所有 mpv 命令与纹理尺寸变更在同一串行队列内
+/// 执行，generation 令牌取消过期任务；`@apex_sr` 标签只管理本功能的滤镜，
+/// 不修改 `vo` / `hwdec`。
+class SuperResolutionRuntime {
+  SuperResolutionRuntime({
+    SuperResolutionBridgeFactory? bridgeFactory,
+    TextureSizeSetter? textureSizeSetter,
+    this.onFallback,
+  }) : _supported = superResolutionSupported,
+       _bridgeFactory = bridgeFactory ?? _defaultBridgeFactory,
+       _textureSizeSetter = textureSizeSetter ?? _defaultTextureSizeSetter;
+
+  final bool _supported;
+  final SuperResolutionBridgeFactory _bridgeFactory;
+  final TextureSizeSetter _textureSizeSetter;
+
+  /// 自动回退并清理完成后回调（参数为展示给用户的提示文案）。
+  final void Function(String message)? onFallback;
+
+  static const String _filterLabel = 'apex_sr';
+
+  static final RegExp _shaderErrorPattern = RegExp(
+    r'shaderc|d3dcompile|spirv|glsl|user_shader|shader.*(fail|error|compile)',
+    caseSensitive: false,
+  );
+
+  Player? _player;
+  VideoController? _videoController;
+  StreamSubscription<PlayerLog>? _logSub;
+  StreamSubscription<VideoParams>? _videoParamsSub;
+  StreamSubscription<VideoParams>? _pendingApplySub;
+  ({int width, int height})? _lastTextureSize;
+  SuperResolutionMode _appliedMode = SuperResolutionMode.off;
+  bool _textureOverridden = false;
+  bool _disposed = false;
+  int _generation = 0;
+  Future<void> _queue = Future<void>.value();
+
+  /// 绑定当前主播放器。首次挂载发生在 `player.open` 之前，GLSL 需等首个有效
+  /// `videoParams` 到达后再下发，否则算不出 2× FBO 尺寸，放大 pass 的 `WHEN`
+  /// 条件不会触发；已有尺寸或硬件 VPP 模式立即下发。
+  void attachPlayer(
+    Player player,
+    VideoController? videoController, {
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+  }) {
+    if (_disposed || !_supported) return;
+    _generation++;
+    final int attachGen = _generation;
+    unawaited(_logSub?.cancel());
+    unawaited(_videoParamsSub?.cancel());
+    unawaited(_pendingApplySub?.cancel());
+    _logSub = null;
+    _videoParamsSub = null;
+    _pendingApplySub = null;
+    _lastTextureSize = null;
+    _player = player;
+    _videoController = videoController;
+    _appliedMode = SuperResolutionMode.off;
+    _textureOverridden = false;
+    if (_bridgeFactory(player) == null) return;
+
+    _logSub = player.stream.log.listen(
+      (PlayerLog event) => _onLog(player, event),
+      onError: (_) {},
+    );
+    _videoParamsSub = player.stream.videoParams.listen((VideoParams p) {
+      if (_disposed || !identical(_player, player) || !_appliedMode.isGlsl) {
+        return;
+      }
+      _syncTextureSize(p.dw, p.dh, p.rotate ?? 0);
+    });
+
+    if (mode == SuperResolutionMode.off) return;
+    final bool hasSizeNow =
+        (player.state.videoParams.dw ?? 0) > 0 &&
+        (player.state.videoParams.dh ?? 0) > 0;
+    if (hasSizeNow || mode.isHardware) {
+      unawaited(
+        apply(
+          player: player,
+          videoController: videoController,
+          mode: mode,
+          tier: tier,
+        ),
+      );
+      return;
+    }
+
+    StreamSubscription<VideoParams>? pending;
+    pending = player.stream.videoParams.listen((VideoParams p) {
+      final int dw = p.dw ?? 0, dh = p.dh ?? 0;
+      if (dw <= 0 || dh <= 0) return;
+      unawaited(pending?.cancel());
+      if (identical(_pendingApplySub, pending)) _pendingApplySub = null;
+      if (_disposed || attachGen != _generation) return;
+      unawaited(
+        apply(
+          player: player,
+          videoController: videoController,
+          mode: mode,
+          tier: tier,
+        ),
+      );
+    });
+    _pendingApplySub = pending;
+  }
+
+  /// 下发模式与档位。被更新选择取代、平台/播放器不支持时返回 false 且不触发
+  /// [onFallback]；真实下发失败会先清理回普通播放再触发 [onFallback]。
+  Future<bool> apply({
+    required Player player,
+    VideoController? videoController,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+  }) {
+    if (_disposed || !_supported) return Future<bool>.value(false);
+    // 同步停掉旧管线日志回退判定，避免 waitReady 期间迟到日志误杀新选择。
+    _appliedMode = SuperResolutionMode.off;
+    final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
+    if (bridge == null) return Future<bool>.value(false);
+    unawaited(_pendingApplySub?.cancel());
+    _pendingApplySub = null;
+
+    final int gen = ++_generation;
+    final VideoController? targetController =
+        videoController ?? _videoController;
+    return _enqueueTask(() async {
+      if (_disposed || gen != _generation) return false;
+      bool ok = false;
+      try {
+        ok = await _applySerial(
+          bridge,
+          player,
+          targetController,
+          mode,
+          tier,
+          gen,
+        );
+      } catch (_) {
+        ok = false;
+      }
+      if (!ok &&
+          !_disposed &&
+          gen == _generation &&
+          mode != SuperResolutionMode.off) {
+        // 已处于串行队列内，直接清理，避免再次入队造成自等死锁。
+        await _cleanMpv(bridge, targetController);
+        _appliedMode = SuperResolutionMode.off;
+        if (!_disposed) {
+          onFallback?.call('超分辨率开启失败，已回退普通播放');
+        }
+        return false;
+      }
+      return ok;
+    });
+  }
+
+  Future<void> _syncTextureSize(int? dw, int? dh, int rotate) async {
+    final ({int width, int height})? size = superResolutionTextureSize(
+      dw,
+      dh,
+      rotate: rotate,
+    );
+    await _enqueueTask(() async {
+      if (_disposed || !_appliedMode.isGlsl) return false;
+      if (size == null) {
+        if (!_textureOverridden && _lastTextureSize == null) return false;
+        await _applyTextureSize(_videoController, null);
+        return true;
+      }
+      if (size == _lastTextureSize) return false;
+      await _applyTextureSize(_videoController, size);
+      return true;
+    });
+  }
+
+  Future<void> _applyTextureSize(
+    VideoController? controller,
+    ({int width, int height})? size,
+  ) async {
+    if (size != null) {
+      await _textureSizeSetter(controller, size.width, size.height);
+      _textureOverridden = true;
+      _lastTextureSize = size;
+    } else if (_textureOverridden || _lastTextureSize != null) {
+      await _textureSizeSetter(controller, null, null);
+      _textureOverridden = false;
+      _lastTextureSize = null;
+    }
+  }
+
+  /// 串行队列原语：返回的 future 以 false 表示异常或被跳过，绝不向外抛错，
+  /// 队列本身也永不出错，保证后续任务可继续执行。
+  Future<bool> _enqueueTask(Future<bool> Function() body) {
+    final Completer<bool> completer = Completer<bool>();
+    _queue = _queue
+        .then((_) async {
+          bool ok = false;
+          try {
+            ok = await body();
+          } catch (_) {
+            ok = false;
+          }
+          if (!completer.isCompleted) completer.complete(ok);
+        })
+        .catchError((Object _) {
+          if (!completer.isCompleted) completer.complete(false);
+        });
+    return completer.future;
+  }
+
+  Future<bool> _applySerial(
+    SuperResolutionMpvBridge bridge,
+    Player player,
+    VideoController? controller,
+    SuperResolutionMode mode,
+    SuperResolutionTier tier,
+    int gen,
+  ) async {
+    await bridge.waitReady();
+    if (_disposed || gen != _generation || !_supported) return false;
+
+    // 拆除旧管线前停止按旧模式匹配错误日志，避免迟到日志误杀新选择。
+    _appliedMode = SuperResolutionMode.off;
+
+    if (mode == SuperResolutionMode.off) {
+      await _cleanMpv(bridge, controller);
+      if (_disposed || gen != _generation) return false;
+      _appliedMode = SuperResolutionMode.off;
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _removeVppFilter(SuperResolutionMpvBridge bridge) async {
+    try {
+      await bridge.command(const <String>[
+        'no-osd',
+        'vf',
+        'remove',
+        '@$_filterLabel',
+      ]);
+    } catch (_) {
+      // 标签不存在时 mpv 报错属预期。
+    }
+  }
+
+  Future<void> _cleanMpv(
+    SuperResolutionMpvBridge bridge,
+    VideoController? controller,
+  ) async {
+    await _removeVppFilter(bridge);
+    try {
+      await bridge.command(const <String>[
+        'no-osd',
+        'change-list',
+        'glsl-shaders',
+        'clr',
+        '',
+      ]);
+    } catch (_) {}
+    if (_textureOverridden || _lastTextureSize != null) {
+      try {
+        await _applyTextureSize(controller, null);
+      } catch (_) {
+        _textureOverridden = false;
+        _lastTextureSize = null;
+      }
+    }
+  }
+
+  void _onLog(Player player, PlayerLog event) {
+    if (_disposed ||
+        !identical(_player, player) ||
+        _appliedMode == SuperResolutionMode.off ||
+        !(event.level.contains('error') || event.level == 'fatal')) {
+      return;
+    }
+    final String text = event.text;
+    final String lower = text.toLowerCase();
+    if (_appliedMode.isGlsl) {
+      // 纯缓存读写失败不回退，但编译错误即使提到缓存路径也必须回退。
+      final bool cacheOnly = lower.contains('cache') &&
+          !lower.contains('compile') &&
+          !lower.contains('shaderc') &&
+          !lower.contains('d3dcompile') &&
+          !lower.contains('spirv');
+      if (!cacheOnly && _shaderErrorPattern.hasMatch(text)) {
+        _scheduleFallback('超分辨率加载失败，已回退普通播放');
+      }
+    } else if (_appliedMode.isHardware) {
+      if (lower.contains('disabling filter') &&
+          (lower.contains(_filterLabel) || lower.contains('d3d11vpp'))) {
+        _scheduleFallback('硬件超分不可用，已回退普通播放');
+      }
+    }
+  }
+
+  void _scheduleFallback(String message) {
+    if (_disposed || !_supported || _appliedMode == SuperResolutionMode.off) {
+      return;
+    }
+    final Player? player = _player;
+    final VideoController? controller = _videoController;
+    final SuperResolutionMpvBridge? bridge = player == null
+        ? null
+        : _bridgeFactory(player);
+    // 同步置 off 作为防重入守卫，并作废正在执行的 apply。
+    _appliedMode = SuperResolutionMode.off;
+    final int fallbackGen = ++_generation;
+    unawaited(_pendingApplySub?.cancel());
+    _pendingApplySub = null;
+    _enqueueTask(() async {
+      if (_disposed) return false;
+      if (bridge != null) await _cleanMpv(bridge, controller);
+      if (!_disposed && fallbackGen == _generation) {
+        onFallback?.call(message);
+      }
+      return true;
+    });
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _generation++;
+    _appliedMode = SuperResolutionMode.off;
+    unawaited(_logSub?.cancel());
+    unawaited(_videoParamsSub?.cancel());
+    unawaited(_pendingApplySub?.cancel());
+    _logSub = null;
+    _videoParamsSub = null;
+    _pendingApplySub = null;
+    _lastTextureSize = null;
+    _player = null;
+    _videoController = null;
+  }
 }

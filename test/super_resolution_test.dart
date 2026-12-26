@@ -4,7 +4,77 @@ import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/player/super_resolution.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/fake_platform_player.dart';
+
+class _FakeMpvBridge implements SuperResolutionMpvBridge {
+  final List<List<String>> commands = <List<String>>[];
+  final Map<String, String> props = <String, String>{
+    'vf': '',
+    'glsl-shaders': '',
+    'dwidth': '1280',
+    'dheight': '720',
+  };
+  Future<void> Function()? onWaitReady;
+  Future<void> Function(List<String> args)? onCommand;
+  bool failOnVfAppend = false;
+  bool failOnShaderSet = false;
+
+  @override
+  Future<void> waitReady() async => onWaitReady?.call();
+
+  @override
+  Future<void> command(List<String> args) async {
+    await onCommand?.call(args);
+    commands.add(List<String>.of(args));
+    expect(args.first, 'no-osd', reason: 'mpv 命令不应触发自带 OSD');
+    if (args[1] == 'vf') {
+      if (args[2] == 'remove') {
+        if ((props['vf'] ?? '').isEmpty) {
+          throw StateError('filter not found');
+        }
+        props['vf'] = '';
+      } else if (args[2] == 'append') {
+        if (failOnVfAppend) throw StateError('vf append rejected');
+        props['vf'] = args[3];
+      }
+    } else if (args[1] == 'change-list' && args[2] == 'glsl-shaders') {
+      if (args[3] == 'clr') {
+        props['glsl-shaders'] = '';
+      } else if (args[3] == 'set') {
+        if (failOnShaderSet) throw StateError('shader set rejected');
+        props['glsl-shaders'] = args[4];
+      }
+    }
+  }
+
+  @override
+  Future<String> getProperty(String property) async => props[property] ?? '';
+}
+
+class _LogFakePlatformPlayer extends FakePlatformPlayer {
+  void emitLog(String level, String text) {
+    logController.add(PlayerLog(prefix: 'test', level: level, text: text));
+  }
+}
+
+Future<void> _waitFor(
+  bool Function() condition, {
+  int maxTicks = 300,
+  String? reason,
+}) async {
+  for (int i = 0; i < maxTicks; i++) {
+    if (condition()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+  }
+  fail(reason ?? 'condition not met');
+}
+
+
+Player _makePlayer([FakePlatformPlayer? platform]) =>
+    Player(platformPlayer: platform ?? FakePlatformPlayer());
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -301,6 +371,29 @@ void main() {
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       expect(prefs.getString('playback.superResolutionMode.v1'), 'anime4k');
       expect(prefs.getString('playback.superResolutionTier.v1'), 'performance');
+    });
+  });
+
+  group('SuperResolutionRuntime', () {
+    test('关闭模式清理旧管线并返回成功', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+        bridgeFactory: (_) => bridge,
+      );
+      final _LogFakePlatformPlayer platform = _LogFakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      final bool ok = await runtime.apply(
+        player: player,
+        mode: SuperResolutionMode.off,
+        tier: SuperResolutionTier.performance,
+      );
+      expect(ok, isTrue);
+      await _waitFor(() => bridge.commands.isNotEmpty);
+      expect(bridge.props['vf'], isEmpty);
+      expect(bridge.props['glsl-shaders'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
     });
   });
 }
