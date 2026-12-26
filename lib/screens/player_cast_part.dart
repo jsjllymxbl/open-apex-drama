@@ -36,12 +36,23 @@ extension _PlayerScreenCast on _PlayerScreenState {
       _cast = null;
     } else {
       // 只在首次投屏时记本地状态：换设备不能把「投屏前正在播放」覆盖成暂停。
-      _castLocalWasPlaying = _player?.state.playing ?? false;
+      // 后台编译自动暂停时 state.playing 已是 false，但用户投屏前实际在播放，
+      // 也要按“投屏前在播放”记录，停止投屏后才能恢复。
+      final bool pausedForCompile =
+          _superResolutionSupported &&
+          player != null &&
+          _srRuntime.isPausedForBackgroundCompile(player);
+      _castLocalWasPlaying =
+          (player?.state.playing ?? false) || pausedForCompile;
       // 预加载的下一集在投屏期间用不上，留着还会被切集快路径提升成主画面。
       _disposePreload();
       _clearPrefetch();
     }
-    // 先暂停本地播放，避免手机 / 电脑和电视同时出声。
+    // 先取消后台编译并暂停本地播放，避免手机 / 电脑和电视同时出声，
+    // 也避免旧编译完成后在投屏期间自动起播。
+    if (_superResolutionSupported) {
+      _srRuntime.cancelBackgroundCompile();
+    }
     try {
       await player?.pause();
     } catch (_) {}
@@ -183,7 +194,12 @@ extension _PlayerScreenCast on _PlayerScreenState {
       await player.seek(last.position);
     }
     if (_castLocalWasPlaying) {
-      await player.play();
+      if (_superResolutionSupported) {
+        await _srRuntime.resumeAfterBackgroundCompileCancel(player);
+        await _srRuntime.playUnlessBackgroundCompilePaused(player);
+      } else {
+        await player.play();
+      }
     }
   }
 }

@@ -16,6 +16,7 @@ class FakePlatformPlayer extends PlatformPlayer {
   /// 按发生顺序记录的调用与事件，如 `open:`、`stop`、`episodeEnd`、`dispose`。
   final List<String> calls = <String>[];
   bool disposed = false;
+  Future<void> Function()? onPause;
 
   void emitVideoSize(int width, int height, {int rotate = 0}) {
     final params = VideoParams(dw: width, dh: height, rotate: rotate);
@@ -88,6 +89,8 @@ class FakePlatformPlayer extends PlatformPlayer {
   @override
   Future<void> pause() async {
     calls.add('pause');
+    final Future<void> Function()? hook = onPause;
+    if (hook != null) await hook();
     state = state.copyWith(playing: false);
     _emitPlaying(false);
   }

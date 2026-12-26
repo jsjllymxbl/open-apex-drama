@@ -1,8 +1,10 @@
+import 'dart:async';
 
 import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/data/mock_data.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
 import 'package:apexduanju/player/player_environment.dart';
+import 'package:apexduanju/player/shader_precompile.dart';
 import 'package:apexduanju/player/super_resolution.dart';
 import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/player_screen.dart';
@@ -17,6 +19,118 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fake_platform_player.dart';
+
+class _UiFakeMpvBridge implements SuperResolutionMpvBridge {
+  final List<List<String>> commands = <List<String>>[];
+  final Map<String, String> props = <String, String>{
+    'vf': '',
+    'glsl-shaders': '',
+    'dwidth': '1280',
+    'dheight': '720',
+  };
+
+  @override
+  Future<void> waitReady() async {}
+
+  @override
+  Future<void> command(List<String> args) async {
+    commands.add(List<String>.of(args));
+    if (args[1] == 'vf') {
+      if (args[2] == 'remove') {
+        props['vf'] = '';
+      } else if (args[2] == 'append') {
+        props['vf'] = args[3];
+      }
+    } else if (args[1] == 'change-list' && args[2] == 'glsl-shaders') {
+      if (args[3] == 'clr') {
+        props['glsl-shaders'] = '';
+      } else if (args[3] == 'set') {
+        props['glsl-shaders'] = args[4];
+      }
+    }
+  }
+
+  @override
+  Future<String> getProperty(String property) async => props[property] ?? '';
+
+  @override
+  Future<void> setProperty(String property, String value) async {
+    props[property] = value;
+  }
+}
+
+class _UiFakeBackend implements ShaderPrecompileBackend {
+  final List<ShaderPrecompileRequest> requests = <ShaderPrecompileRequest>[];
+  final List<Completer<ShaderPrecompileResult>> _completers =
+      <Completer<ShaderPrecompileResult>>[];
+
+  @override
+  Future<ShaderPrecompileResult> compile(ShaderPrecompileRequest request) {
+    requests.add(request);
+    final Completer<ShaderPrecompileResult> completer =
+        Completer<ShaderPrecompileResult>();
+    _completers.add(completer);
+    return completer.future;
+  }
+
+  void complete(int index) {
+    final Completer<ShaderPrecompileResult> completer = _completers[index];
+    if (!completer.isCompleted) {
+      completer.complete(
+        const ShaderPrecompileResult(
+          success: true,
+          cacheWarmed: true,
+          elapsed: Duration.zero,
+        ),
+      );
+    }
+  }
+}
+
+SuperResolutionRuntimeFactory _fakeRuntimeFactory(
+  _UiFakeMpvBridge bridge,
+  _UiFakeBackend backend,
+) =>
+    ({
+      void Function(String message)? onFallback,
+      void Function(String? shaderLabel)? onBackgroundCompileStateChanged,
+      void Function(
+        String message,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+      )?
+      onBackgroundCompileFailed,
+    }) => SuperResolutionRuntime(
+      bridgeFactory: (_) => bridge,
+      shaderPreparer: (_) async => r'C:\shaders',
+      shaderCacheDirProvider: () async => 'C:/cache',
+      shaderCacheWarmChecker: (
+        String cacheDir,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+        List<String> names,
+        String dir, {
+        int? width,
+        int? height,
+        String? hwdec,
+      }) async => false,
+      shaderCacheWarmMarker: (
+        String cacheDir,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+        List<String> names,
+        String dir, {
+        int? width,
+        int? height,
+        String? hwdec,
+        Set<String>? previousCacheFiles,
+      }) async {},
+      textureSizeSetter: (_, _, _) async {},
+      precompileBackend: backend,
+      onFallback: onFallback,
+      onBackgroundCompileStateChanged: onBackgroundCompileStateChanged,
+      onBackgroundCompileFailed: onBackgroundCompileFailed,
+    );
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -122,6 +236,31 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       await tester.pumpAndSettle();
     }
+  }
+
+  Future<void> waitForBackend(
+    WidgetTester tester,
+    _UiFakeBackend backend,
+  ) async {
+    for (int i = 0; i < 40 && backend.requests.isEmpty; i++) {
+      await tester.pump();
+    }
+    expect(backend.requests, isNotEmpty, reason: '后台编译应已启动');
+  }
+
+  Future<void> waitForHint(WidgetTester tester) async {
+    for (
+      int i = 0;
+      i < 40 &&
+          find
+              .byKey(const Key('sr-background-compile-hint'))
+              .evaluate()
+              .isEmpty;
+      i++
+    ) {
+      await tester.pump();
+    }
+    expect(find.byKey(const Key('sr-background-compile-hint')), findsOneWidget);
   }
 
   double bottomSpeedLeft(WidgetTester tester) {
@@ -338,6 +477,190 @@ void main() {
         await pumpPlayerUi(tester);
         expect(find.byTooltip('超分辨率'), findsNothing);
         expect(bottomSpeedLeft(tester), greaterThan(0));
+      });
+    });
+
+    testWidgets('冷缓存 ArtCNN：自动暂停并显示新提示，可继续播放，编译完成后应用', (
+      WidgetTester tester,
+    ) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerUi(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        fake.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+        await tester.pump();
+
+        expect(
+          find.text('正在后台编译 ArtCNN 着色器，可继续播放或切换其他选项，完成后自动应用'),
+          findsOneWidget,
+        );
+        expect(
+          find.ancestor(
+            of: find.byKey(const Key('sr-background-compile-hint')),
+            matching: find.byType(IgnorePointer),
+          ),
+          findsWidgets,
+          reason: '提示必须是非阻塞的',
+        );
+        expect(fake.state.playing, isFalse, reason: '冷编译先自动暂停');
+
+        final Finder playButton = find.byTooltip('播放');
+        expect(playButton, findsOneWidget, reason: '继续播放入口必须可用');
+        await tester.tap(playButton);
+        await tester.pump();
+        expect(fake.state.playing, isTrue, reason: '用户可立即继续播放');
+        expect(
+          find.byKey(const Key('sr-background-compile-hint')),
+          findsOneWidget,
+          reason: '继续播放后后台编译仍在进行',
+        );
+        final int pauseCount = fake.calls
+            .where((String c) => c == 'pause')
+            .length;
+
+        backend.complete(0);
+        for (
+          int i = 0;
+          i < 40 && (bridge.props['glsl-shaders'] ?? '').isEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(bridge.props['glsl-shaders'], contains('ArtCNN_C4F16'));
+        expect(fake.state.playing, isTrue);
+        expect(
+          fake.calls.where((String c) => c == 'pause').length,
+          pauseCount,
+          reason: '用户继续播放后编译完成不应再次暂停',
+        );
+        for (
+          int i = 0;
+          i < 40 &&
+              find
+                  .byKey(const Key('sr-background-compile-hint'))
+                  .evaluate()
+                  .isNotEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(
+          find.byKey(const Key('sr-background-compile-hint')),
+          findsNothing,
+        );
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    });
+
+    testWidgets('编译中切换其他超分选项：立即生效，旧结果丢弃，提示消失', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerUi(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        fake.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+        expect(fake.state.playing, isFalse);
+
+        await tester.tap(find.byTooltip('超分辨率'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.byKey(const ValueKey<String>('sr-mode-anime4k')));
+        await tester.pump();
+        for (
+          int i = 0;
+          i < 40 && (bridge.props['glsl-shaders'] ?? '').isEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(bridge.props['glsl-shaders'], contains('Anime4K'));
+        expect(fake.state.playing, isTrue, reason: '切到快着色器后恢复播放');
+        expect(
+          find.byKey(const Key('sr-background-compile-hint')),
+          findsNothing,
+        );
+
+        backend.complete(0);
+        for (int i = 0; i < 20; i++) {
+          await tester.pump();
+        }
+        expect(bridge.props['glsl-shaders'], contains('Anime4K'));
+        expect(bridge.props['glsl-shaders'], isNot(contains('ArtCNN')));
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('playback.superResolutionMode.v1'), 'anime4k');
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    });
+
+    testWidgets('编译中手动暂停：编译完成后只下发 ArtCNN，不自动起播', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerUi(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        fake.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+
+        await tester.tap(find.byTooltip('播放'));
+        await tester.pump();
+        expect(fake.state.playing, isTrue);
+        await tester.tap(find.byTooltip('暂停'));
+        await tester.pump();
+        expect(fake.state.playing, isFalse);
+
+        backend.complete(0);
+        for (
+          int i = 0;
+          i < 40 && (bridge.props['glsl-shaders'] ?? '').isEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(bridge.props['glsl-shaders'], contains('ArtCNN_C4F16'));
+        expect(fake.state.playing, isFalse, reason: '手动暂停后不应自动起播');
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
       });
     });
 

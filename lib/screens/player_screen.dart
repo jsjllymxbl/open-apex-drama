@@ -2102,7 +2102,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (superseded()) return;
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
       if (playWhenReady) {
-        await player.play();
+        if (_superResolutionSupported) {
+          await _srRuntime.playUnlessBackgroundCompilePaused(player);
+        } else {
+          await player.play();
+        }
       } else {
         await player.pause();
       }
@@ -2826,7 +2830,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
             );
           } else {
-            unawaited(_player?.play() ?? Future<void>.value());
+            final Player? player = _player;
+            if (player != null) {
+              if (_superResolutionSupported) {
+                unawaited(
+                  _srRuntime.continuePlaybackDuringBackgroundCompile(player),
+                );
+              } else {
+                unawaited(player.play());
+              }
+            }
           }
         }
         return;
@@ -2842,7 +2855,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           );
         } else if (_playing) {
           _bossPausedByMe = true;
-          unawaited(_player?.pause() ?? Future<void>.value());
+          final Player? player = _player;
+          if (player != null) {
+            if (_superResolutionSupported) {
+              _srRuntime.relinquishBackgroundCompilePause(player);
+            }
+            unawaited(player.pause());
+          }
         }
       }
       await _setBossWindowVisible(false);
@@ -3481,7 +3500,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       unawaited(_openCast());
       return;
     }
-    _player?.playOrPause();
+    final Player? player = _player;
+    if (player == null) {
+      return;
+    }
+    if (_superResolutionSupported) {
+      // 后台编译自动暂停期间点播放：立即按当前模式继续播放，放弃自动恢复。
+      if (_srRuntime.isPausedForBackgroundCompile(player)) {
+        unawaited(_srRuntime.continuePlaybackDuringBackgroundCompile(player));
+        return;
+      }
+      if (player.state.playing) {
+        // 用户手动暂停：放弃编译完成后的自动起播。
+        _srRuntime.relinquishBackgroundCompilePause(player);
+      }
+    }
+    player.playOrPause();
   }
 
   /// 桌面键盘快捷键表（↔ 移动端手势的键鼠映射，见类文档）。

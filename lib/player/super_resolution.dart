@@ -700,6 +700,8 @@ class SuperResolutionRuntime {
   ({int width, int height})? _lastTextureSize;
   SuperResolutionMode _appliedMode = SuperResolutionMode.off;
   SuperResolutionTier _appliedTier = SuperResolutionTier.performance;
+  SuperResolutionMode _requestedMode = SuperResolutionMode.off;
+  SuperResolutionTier _requestedTier = SuperResolutionTier.performance;
   bool _textureOverridden = false;
   bool _disposed = false;
   int _generation = 0;
@@ -708,6 +710,8 @@ class SuperResolutionRuntime {
   Player? _backgroundCompilePausedPlayer;
   String? _backgroundCompilingShader;
   bool _logFallbackSuppressed = false;
+  bool _backgroundCompileCanceled = false;
+  bool _backgroundCompileInFlight = false;
   String _media = '';
   Map<String, String> _headers = const <String, String>{};
   Map<String, String> _extraOptions = const <String, String>{};
@@ -723,9 +727,18 @@ class SuperResolutionRuntime {
     onBackgroundCompileStateChanged?.call(shader);
   }
 
+  bool _ownsBackgroundCompilePause(Player player) =>
+      _pausedForBackgroundCompile &&
+      identical(_backgroundCompilePausedPlayer, player);
+
+  /// 指定播放器是否因后台编译被自动暂停（仍持有自动恢复所有权）。
+  bool isPausedForBackgroundCompile(Player player) =>
+      _ownsBackgroundCompilePause(player);
+
   void _invalidateBackgroundCompile() {
     _precompileController.invalidate();
     _pendingBackgroundCompile = null;
+    _backgroundCompileInFlight = false;
     _setBackgroundCompiling(null);
   }
 
@@ -734,11 +747,16 @@ class SuperResolutionRuntime {
   /// 用于切流/重建前：同时压住旧管线的迟到错误日志，直到下一次 apply 接管。
   void cancelBackgroundCompile() {
     if (_disposed || !_supported) return;
+    final bool hadBackgroundCompile =
+        _backgroundCompileInFlight ||
+        _backgroundCompilingShader != null ||
+        _pendingBackgroundCompile != null;
     _generation++;
     unawaited(_pendingApplySub?.cancel());
     _pendingApplySub = null;
     _invalidateBackgroundCompile();
     _releaseBackgroundCompilePause();
+    _backgroundCompileCanceled = hadBackgroundCompile;
     _logFallbackSuppressed = true;
   }
 
@@ -747,33 +765,94 @@ class SuperResolutionRuntime {
     _backgroundCompilePausedPlayer = null;
   }
 
-  Future<void> _resumePlayer(Player player) async {
+  Future<void> _resumeBackgroundCompilePause() async {
+    if (!_pausedForBackgroundCompile) return;
+    final Player? player = _backgroundCompilePausedPlayer;
+    _releaseBackgroundCompilePause();
+    if (player == null || _disposed) return;
     if (player.platform?.disposeRequested.isCompleted == true) return;
     try {
       await player.play();
     } catch (_) {}
   }
 
-  Future<void> _resumeBackgroundCompilePause() async {
-    if (!_pausedForBackgroundCompile) return;
-    final Player? player = _backgroundCompilePausedPlayer;
-    _pausedForBackgroundCompile = false;
-    _backgroundCompilePausedPlayer = null;
-    if (player != null && !_disposed) {
-      await _resumePlayer(player);
-    }
-  }
-
-  Future<void> _takeBackgroundCompilePause(Player player) async {
-    if (_pausedForBackgroundCompile &&
-        identical(_backgroundCompilePausedPlayer, player)) {
-      return;
-    }
+  Future<void> _takeBackgroundCompilePause(Player player, int gen) async {
+    if (_ownsBackgroundCompilePause(player)) return;
     _pausedForBackgroundCompile = true;
     _backgroundCompilePausedPlayer = player;
     try {
       await player.pause();
-    } catch (_) {}
+    } catch (_) {
+      if (identical(_backgroundCompilePausedPlayer, player)) {
+        _releaseBackgroundCompilePause();
+      }
+      return;
+    }
+    if (_disposed || gen != _generation) {
+      if (identical(_backgroundCompilePausedPlayer, player)) {
+        _releaseBackgroundCompilePause();
+      }
+      return;
+    }
+    if (!_ownsBackgroundCompilePause(player) && !player.state.playing) {
+      try {
+        await player.play();
+      } catch (_) {}
+    }
+  }
+
+  /// 后台编译自动暂停期间由播放页统一走此入口起播，避免 `_boot` / 预加载提升
+  /// 的 `play()` 覆盖 runtime 的暂停所有权。
+  Future<void> playUnlessBackgroundCompilePaused(Player player) async {
+    if (_disposed) return;
+    if (_ownsBackgroundCompilePause(player)) return;
+    await player.play();
+  }
+
+  /// 用户在后台编译自动暂停期间点击播放/继续播放：立即恢复当前模式播放，
+  /// 放弃自动恢复所有权；后台编译继续，完成后只下发 ArtCNN，不再暂停。
+  Future<void> continuePlaybackDuringBackgroundCompile(Player player) async {
+    if (_disposed) return;
+    if (_ownsBackgroundCompilePause(player)) {
+      relinquishBackgroundCompilePause(player);
+    }
+    await resumeAfterBackgroundCompileCancel(player);
+    await player.play();
+  }
+
+  /// 取消后台编译后恢复播放时调用：解除日志回退抑制；若取消时确有后台编译
+  /// 在跑，则按当前请求模式/档位重新接管，避免冷缓存编译被投屏/老板键吞掉。
+  Future<void> resumeAfterBackgroundCompileCancel(
+    Player player, {
+    bool reapply = true,
+    bool keepCanceled = false,
+  }) async {
+    if (_disposed || !identical(_player, player)) return;
+    _logFallbackSuppressed = false;
+    if (!_backgroundCompileCanceled) return;
+    if (!reapply) {
+      if (!keepCanceled) _backgroundCompileCanceled = false;
+      return;
+    }
+    _backgroundCompileCanceled = false;
+    final SuperResolutionMode mode = _requestedMode;
+    final SuperResolutionTier tier = _requestedTier;
+    if (mode == SuperResolutionMode.off) return;
+    await apply(
+      player: player,
+      videoController: _videoController,
+      mode: mode,
+      tier: tier,
+      expectPlaying: player.state.playing,
+      allowAutoPause: false,
+    );
+  }
+
+  /// 用户手动暂停时放弃自动恢复，避免编译完成后又自动起播。
+  void relinquishBackgroundCompilePause(Player player) {
+    if (_ownsBackgroundCompilePause(player)) {
+      _releaseBackgroundCompilePause();
+    }
   }
 
   /// 播放页/当前流上下文提供后台编译所需的媒体地址、请求头与 mpv 选项。
@@ -799,7 +878,9 @@ class SuperResolutionRuntime {
         cacheDir: pending.cacheDir,
         targetSize: pending.targetSize,
         gen: pending.gen,
-        expectPlaying: pending.expectPlaying,
+        expectPlaying: pending.allowAutoPause
+            ? pending.player.state.playing
+            : pending.expectPlaying,
         allowAutoPause: pending.allowAutoPause,
         previousCacheFiles: pending.previousCacheFiles,
       ),
@@ -822,6 +903,7 @@ class SuperResolutionRuntime {
     _invalidateBackgroundCompile();
     _releaseBackgroundCompilePause();
     _logFallbackSuppressed = false;
+    _backgroundCompileCanceled = false;
     final int attachGen = _generation;
     unawaited(_logSub?.cancel());
     unawaited(_videoParamsSub?.cancel());
@@ -832,6 +914,8 @@ class SuperResolutionRuntime {
     _lastTextureSize = null;
     _player = player;
     _videoController = videoController;
+    _requestedMode = mode;
+    _requestedTier = tier;
     _appliedMode = SuperResolutionMode.off;
     _appliedTier = tier;
     _textureOverridden = false;
@@ -860,7 +944,7 @@ class SuperResolutionRuntime {
           videoController: videoController,
           mode: mode,
           tier: tier,
-          expectPlaying: expect,
+          expectPlaying: allowAutoPause ? player.state.playing : expect,
           allowAutoPause: allowAutoPause,
         ),
       );
@@ -880,7 +964,7 @@ class SuperResolutionRuntime {
           videoController: videoController,
           mode: mode,
           tier: tier,
-          expectPlaying: expect,
+          expectPlaying: allowAutoPause ? player.state.playing : expect,
           allowAutoPause: allowAutoPause,
         ),
       );
@@ -899,6 +983,9 @@ class SuperResolutionRuntime {
     bool allowAutoPause = true,
   }) {
     if (_disposed || !_supported) return Future<bool>.value(false);
+    _requestedMode = mode;
+    _requestedTier = tier;
+    _backgroundCompileCanceled = false;
     final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
     if (bridge == null) {
       _releaseBackgroundCompilePause();
@@ -937,7 +1024,9 @@ class SuperResolutionRuntime {
         await _cleanMpv(bridge, targetController);
         _appliedMode = SuperResolutionMode.off;
         _appliedTier = tier;
+        _requestedMode = SuperResolutionMode.off;
         _logFallbackSuppressed = false;
+        _backgroundCompileCanceled = false;
         await _resumeBackgroundCompilePause();
         if (!_disposed) {
           onFallback?.call('超分辨率开启失败，已回退普通播放');
@@ -1173,6 +1262,7 @@ class SuperResolutionRuntime {
     Set<String>? previousCacheFiles,
   }) async {
     if (_disposed || gen != _generation) return false;
+    _backgroundCompileInFlight = true;
     final Set<String> cacheFilesBefore =
         previousCacheFiles ?? await _snapshotMpvCacheFiles(cacheDir);
     if (_disposed || gen != _generation) return false;
@@ -1193,7 +1283,7 @@ class SuperResolutionRuntime {
       return true;
     }
     if (allowAutoPause && expectPlaying) {
-      await _takeBackgroundCompilePause(player);
+      await _takeBackgroundCompilePause(player, gen);
       if (_disposed || gen != _generation) return false;
     }
     final Duration timeout =
@@ -1243,11 +1333,15 @@ class SuperResolutionRuntime {
     required ShaderPrecompileResult result,
   }) {
     if (_disposed || gen != _generation) return;
+    _backgroundCompileInFlight = false;
     _setBackgroundCompiling(null);
     if (!result.success || !result.cacheWarmed) {
       _logFallbackSuppressed = false;
       final SuperResolutionMode fallbackMode = _appliedMode;
       final SuperResolutionTier fallbackTier = _appliedTier;
+      _requestedMode = fallbackMode;
+      _requestedTier = fallbackTier;
+      _backgroundCompileCanceled = false;
       unawaited(_resumeBackgroundCompilePause());
       onBackgroundCompileFailed?.call(
         '${mode.label} 着色器后台编译失败，已保持当前模式',
@@ -1393,7 +1487,9 @@ class SuperResolutionRuntime {
           videoController: controller,
           mode: mode,
           tier: tier,
-          expectPlaying: expectPlaying,
+          expectPlaying: allowAutoPause
+              ? player.state.playing
+              : expectPlaying,
           allowAutoPause: allowAutoPause,
         ),
       );
@@ -1573,7 +1669,9 @@ class SuperResolutionRuntime {
         : _bridgeFactory(player);
     // 同步置 off 作为防重入守卫，并作废正在执行的 apply。
     _appliedMode = SuperResolutionMode.off;
+    _requestedMode = SuperResolutionMode.off;
     _logFallbackSuppressed = false;
+    _backgroundCompileCanceled = false;
     final int fallbackGen = ++_generation;
     unawaited(_pendingApplySub?.cancel());
     _pendingApplySub = null;
@@ -1599,6 +1697,8 @@ class SuperResolutionRuntime {
     _backgroundCompilePausedPlayer = null;
     _backgroundCompilingShader = null;
     _pendingBackgroundCompile = null;
+    _backgroundCompileCanceled = false;
+    _backgroundCompileInFlight = false;
     _precompileController.dispose();
     unawaited(_logSub?.cancel());
     unawaited(_videoParamsSub?.cancel());
