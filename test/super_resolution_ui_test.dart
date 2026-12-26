@@ -1,13 +1,43 @@
+
+import 'package:apexduanju/app_state/playback_prefs.dart';
+import 'package:apexduanju/data/mock_data.dart';
+import 'package:apexduanju/data/repository/mock_repositories.dart';
+import 'package:apexduanju/player/player_environment.dart';
 import 'package:apexduanju/player/super_resolution.dart';
+import 'package:apexduanju/providers/data_providers.dart';
+import 'package:apexduanju/screens/player_screen.dart';
 import 'package:apexduanju/theme/app_colors.dart';
+import 'package:apexduanju/theme/app_theme.dart';
 import 'package:apexduanju/widgets/player_sheet_header.dart';
 import 'package:apexduanju/widgets/super_resolution_sheet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/fake_platform_player.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    superResolutionModeNotifier.value = 'off';
+    superResolutionTierNotifier.value = 'performance';
+  });
+
+  Future<void> runPlatform(
+    TargetPlatform platform,
+    Future<void> Function() body,
+  ) async {
+    debugDefaultTargetPlatformOverride = platform;
+    try {
+      await body();
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  }
 
   Future<List<(SuperResolutionMode, SuperResolutionTier)>> pumpSheet(
     WidgetTester tester, {
@@ -55,6 +85,53 @@ void main() {
     await tester.tap(find.text('open-sr'));
     await tester.pumpAndSettle();
     return events;
+  }
+
+  Future<void> pumpPlayerUi(
+    WidgetTester tester, {
+    PlayerEnvironment? environment,
+    SuperResolutionRuntimeFactory? superResolutionRuntimeFactory,
+  }) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(
+            MockPlaybackRepository(),
+          ),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          darkTheme: AppTheme.dark,
+          home: PlayerScreen(
+            drama: mockHero,
+            environment: environment ?? PlayerEnvironment.live,
+            superResolutionRuntimeFactory: superResolutionRuntimeFactory,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    for (int i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+    }
+  }
+
+  double bottomSpeedLeft(WidgetTester tester) {
+    final List<double> xs = <double>[
+      for (final Element e in find.text('倍速').evaluate())
+        if (tester.getTopLeft(find.byWidget(e.widget)).dy > 600)
+          tester.getTopLeft(find.byWidget(e.widget)).dx,
+    ];
+    expect(xs, isNotEmpty, reason: '底部非紧凑控制栏应有倍速文字');
+    return xs.first;
   }
 
   group('超分辨率弹窗', () {
@@ -200,5 +277,69 @@ void main() {
       expect(sheet.height, lessThan(430));
       expect(tester.takeException(), isNull);
     });
+  });
+
+  group('播放页超分入口与后台编译提示', () {
+    testWidgets('Windows 纯 UI 控制栏：超分按钮在倍速左侧，点开弹窗并记住偏好', (
+      WidgetTester tester,
+    ) async {
+      await runPlatform(TargetPlatform.windows, () async {
+        await pumpPlayerUi(tester);
+
+        final Finder srButton = find.byTooltip('超分辨率');
+        expect(srButton, findsOneWidget);
+        final double srLeft = tester.getTopLeft(srButton).dx;
+        expect(srLeft, lessThan(bottomSpeedLeft(tester)));
+
+        await tester.tap(srButton);
+        await tester.pumpAndSettle();
+        expect(find.byType(BottomSheet), findsOneWidget);
+        expect(find.text('选择后应用'), findsOneWidget);
+        expect(find.text('图形性能不足时可能卡顿'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey<String>('sr-mode-anime4k')));
+        await tester.pumpAndSettle();
+        expect(find.byType(BottomSheet), findsNothing);
+        final Icon icon = tester.widget<Icon>(
+          find.descendant(of: srButton, matching: find.byType(Icon)),
+        );
+        expect(icon.color, AppTokens.immersiveAccent, reason: '开启后按钮图标高亮');
+        final SharedPreferences prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('playback.superResolutionMode.v1'), 'anime4k');
+        expect(tester.takeException(), isNull);
+      });
+    });
+
+    testWidgets('Windows 有 FakePlayer 时底部 _PlaybackProgress 同样在倍速左侧显示超分', (
+      WidgetTester tester,
+    ) async {
+      await runPlatform(TargetPlatform.windows, () async {
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        await pumpPlayerUi(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+        );
+        final Finder srButton = find.byTooltip('超分辨率');
+        expect(srButton, findsOneWidget);
+        expect(
+          tester.getTopLeft(srButton).dx,
+          lessThan(bottomSpeedLeft(tester)),
+        );
+      });
+    });
+
+    testWidgets('非 Windows 平台不显示超分按钮（即便本地存有开启偏好）', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'rtx_vsr',
+      });
+      await runPlatform(TargetPlatform.android, () async {
+        await loadPlaybackPrefs();
+        expect(superResolutionModeNotifier.value, 'off');
+        await pumpPlayerUi(tester);
+        expect(find.byTooltip('超分辨率'), findsNothing);
+        expect(bottomSpeedLeft(tester), greaterThan(0));
+      });
+    });
+
   });
 }
