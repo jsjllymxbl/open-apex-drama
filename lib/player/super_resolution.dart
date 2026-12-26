@@ -11,6 +11,8 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'shader_precompile.dart';
+
 /// 指定平台可用的超分模式（含硬件 VPP 与 GLSL 着色器）。
 /// 未来按平台限制着色器可用性只改这里。
 Set<SuperResolutionMode> superResolutionModesForPlatform(
@@ -337,6 +339,7 @@ typedef ShaderCacheWarmMarker = Future<void> Function(
   int? width,
   int? height,
   String? hwdec,
+  Set<String>? previousCacheFiles,
 });
 
 const String _mpvShaderCacheHeader = 'mpv shader cache v1\n';
@@ -506,6 +509,7 @@ Future<void> defaultShaderCacheWarmMarker(
   int? width,
   int? height,
   String? hwdec,
+  Set<String>? previousCacheFiles,
 }) async {
   try {
     if (cacheDir.trim().isEmpty) return;
@@ -518,7 +522,12 @@ Future<void> defaultShaderCacheWarmMarker(
       cacheDir.replaceAll('/', Platform.pathSeparator),
     );
     if (!await cache.exists()) return;
-    final List<String> cacheFiles = await _listMpvCacheFiles(cache);
+    final List<String> allCacheFiles = await _listMpvCacheFiles(cache);
+    final List<String> cacheFiles = previousCacheFiles == null
+        ? allCacheFiles
+        : allCacheFiles
+              .where((String name) => !previousCacheFiles.contains(name))
+              .toList();
     if (cacheFiles.isEmpty) return;
     cacheFiles.sort();
     final File marker = _warmMarkerFile(
@@ -608,28 +617,73 @@ SuperResolutionMpvBridge? _defaultBridgeFactory(Player player) {
 /// 绑定当前主播放器的超分运行时。所有 mpv 命令与纹理尺寸变更在同一串行队列内
 /// 执行，generation 令牌取消过期任务；`@apex_sr` 标签只管理本功能的滤镜，
 /// 不修改 `vo` / `hwdec`。
+///
+/// 需要后台预编译的着色器（ArtCNN）冷缓存时不在主渲染线程下发着色器，而是由后台 isolate
+/// 调用 [ShaderPrecompileBackend] 编译并写入 mpv 着色器缓存；主播放器只加载
+/// 缓存，避免 `D3DCompile` 卡住主渲染线程。后台编译不可中断，切换选项/切流/
+/// 退页时只作废 generation，旧 isolate 跑完后结果丢弃。
 class SuperResolutionRuntime {
   SuperResolutionRuntime({
     SuperResolutionBridgeFactory? bridgeFactory,
     ShaderFilePreparer? shaderPreparer,
     ShaderCacheDirProvider? shaderCacheDirProvider,
+    ShaderCacheWarmChecker? shaderCacheWarmChecker,
+    ShaderCacheWarmMarker? shaderCacheWarmMarker,
     TextureSizeSetter? textureSizeSetter,
+    ShaderPrecompileBackend? precompileBackend,
+    String hwdec = 'auto',
+    String libmpvPath = 'libmpv-2.dll',
+    Duration? backgroundCompileTimeout,
     this.onFallback,
+    this.onBackgroundCompileStateChanged,
+    this.onBackgroundCompileFailed,
   }) : _supported = superResolutionSupported,
+       _backgroundCompileModes = superResolutionBackgroundCompileModesForPlatform(
+         defaultTargetPlatform,
+       ),
        _bridgeFactory = bridgeFactory ?? _defaultBridgeFactory,
        _shaderPreparer = shaderPreparer ?? prepareSuperResolutionShaders,
        _shaderCacheDirProvider =
            shaderCacheDirProvider ?? prepareShaderCacheDirectory,
-       _textureSizeSetter = textureSizeSetter ?? _defaultTextureSizeSetter;
+       _shaderCacheWarmChecker =
+           shaderCacheWarmChecker ?? defaultShaderCacheWarmChecker,
+       _shaderCacheWarmMarker =
+           shaderCacheWarmMarker ?? defaultShaderCacheWarmMarker,
+       _textureSizeSetter = textureSizeSetter ?? _defaultTextureSizeSetter,
+       _hwdecOption = hwdec,
+       _libmpvPathOption = libmpvPath,
+       _backgroundCompileTimeoutOverride = backgroundCompileTimeout,
+       _precompileController = ShaderPrecompileController(
+         backend: precompileBackend ?? defaultShaderPrecompileBackend,
+       );
 
   final bool _supported;
+  final Set<SuperResolutionMode> _backgroundCompileModes;
   final SuperResolutionBridgeFactory _bridgeFactory;
   final ShaderFilePreparer _shaderPreparer;
   final ShaderCacheDirProvider _shaderCacheDirProvider;
+  final ShaderCacheWarmChecker _shaderCacheWarmChecker;
+  final ShaderCacheWarmMarker _shaderCacheWarmMarker;
   final TextureSizeSetter _textureSizeSetter;
+  final String _hwdecOption;
+  final String _libmpvPathOption;
+  final Duration? _backgroundCompileTimeoutOverride;
+  final ShaderPrecompileController _precompileController;
 
   /// 自动回退并清理完成后回调（参数为展示给用户的提示文案）。
   final void Function(String message)? onFallback;
+
+  /// 后台编译状态变化回调（参数为正在后台编译的着色器名称，null 表示结束），
+  /// 供播放页显示非阻塞提示。
+  final void Function(String? shaderLabel)? onBackgroundCompileStateChanged;
+
+  /// 后台编译失败/超时回调：保持当前模式并提示，参数为回退后的模式与档位。
+  final void Function(
+    String message,
+    SuperResolutionMode mode,
+    SuperResolutionTier tier,
+  )?
+  onBackgroundCompileFailed;
 
   static const String _filterLabel = 'apex_sr';
 
@@ -645,10 +699,112 @@ class SuperResolutionRuntime {
   StreamSubscription<VideoParams>? _pendingApplySub;
   ({int width, int height})? _lastTextureSize;
   SuperResolutionMode _appliedMode = SuperResolutionMode.off;
+  SuperResolutionTier _appliedTier = SuperResolutionTier.performance;
   bool _textureOverridden = false;
   bool _disposed = false;
   int _generation = 0;
   Future<void> _queue = Future<void>.value();
+  bool _pausedForBackgroundCompile = false;
+  Player? _backgroundCompilePausedPlayer;
+  String? _backgroundCompilingShader;
+  bool _logFallbackSuppressed = false;
+  String _media = '';
+  Map<String, String> _headers = const <String, String>{};
+  Map<String, String> _extraOptions = const <String, String>{};
+  _PendingBackgroundCompile? _pendingBackgroundCompile;
+
+  bool _shouldBackgroundCompile(SuperResolutionMode mode) =>
+      _backgroundCompileModes.contains(mode);
+
+  void _setBackgroundCompiling(String? shader) {
+    if (_backgroundCompileModes.isEmpty) return;
+    if (_backgroundCompilingShader == shader) return;
+    _backgroundCompilingShader = shader;
+    onBackgroundCompileStateChanged?.call(shader);
+  }
+
+  void _invalidateBackgroundCompile() {
+    _precompileController.invalidate();
+    _pendingBackgroundCompile = null;
+    _setBackgroundCompiling(null);
+  }
+
+  /// 取消当前后台编译并丢弃结果（不等待旧 isolate 结束）。
+  ///
+  /// 用于切流/重建前：同时压住旧管线的迟到错误日志，直到下一次 apply 接管。
+  void cancelBackgroundCompile() {
+    if (_disposed || !_supported) return;
+    _generation++;
+    unawaited(_pendingApplySub?.cancel());
+    _pendingApplySub = null;
+    _invalidateBackgroundCompile();
+    _releaseBackgroundCompilePause();
+    _logFallbackSuppressed = true;
+  }
+
+  void _releaseBackgroundCompilePause() {
+    _pausedForBackgroundCompile = false;
+    _backgroundCompilePausedPlayer = null;
+  }
+
+  Future<void> _resumePlayer(Player player) async {
+    if (player.platform?.disposeRequested.isCompleted == true) return;
+    try {
+      await player.play();
+    } catch (_) {}
+  }
+
+  Future<void> _resumeBackgroundCompilePause() async {
+    if (!_pausedForBackgroundCompile) return;
+    final Player? player = _backgroundCompilePausedPlayer;
+    _pausedForBackgroundCompile = false;
+    _backgroundCompilePausedPlayer = null;
+    if (player != null && !_disposed) {
+      await _resumePlayer(player);
+    }
+  }
+
+  Future<void> _takeBackgroundCompilePause(Player player) async {
+    if (_pausedForBackgroundCompile &&
+        identical(_backgroundCompilePausedPlayer, player)) {
+      return;
+    }
+    _pausedForBackgroundCompile = true;
+    _backgroundCompilePausedPlayer = player;
+    try {
+      await player.pause();
+    } catch (_) {}
+  }
+
+  /// 播放页/当前流上下文提供后台编译所需的媒体地址、请求头与 mpv 选项。
+  void setMediaContext({
+    required String media,
+    Map<String, String> headers = const <String, String>{},
+    Map<String, String> extraOptions = const <String, String>{},
+  }) {
+    _media = media;
+    _headers = Map<String, String>.unmodifiable(headers);
+    _extraOptions = Map<String, String>.unmodifiable(extraOptions);
+    final _PendingBackgroundCompile? pending = _pendingBackgroundCompile;
+    if (pending == null) return;
+    _pendingBackgroundCompile = null;
+    if (_disposed || pending.gen != _generation) return;
+    unawaited(
+      _startBackgroundCompile(
+        player: pending.player,
+        mode: pending.mode,
+        tier: pending.tier,
+        names: pending.names,
+        directory: pending.directory,
+        cacheDir: pending.cacheDir,
+        targetSize: pending.targetSize,
+        gen: pending.gen,
+        expectPlaying: pending.expectPlaying,
+        allowAutoPause: pending.allowAutoPause,
+        previousCacheFiles: pending.previousCacheFiles,
+      ),
+    );
+  }
 
   /// 绑定当前主播放器。首次挂载发生在 `player.open` 之前，GLSL 需等首个有效
   /// `videoParams` 到达后再下发，否则算不出 2× FBO 尺寸，放大 pass 的 `WHEN`
@@ -658,9 +814,14 @@ class SuperResolutionRuntime {
     VideoController? videoController, {
     required SuperResolutionMode mode,
     required SuperResolutionTier tier,
+    bool? expectPlaying,
+    bool allowAutoPause = true,
   }) {
     if (_disposed || !_supported) return;
     _generation++;
+    _invalidateBackgroundCompile();
+    _releaseBackgroundCompilePause();
+    _logFallbackSuppressed = false;
     final int attachGen = _generation;
     unawaited(_logSub?.cancel());
     unawaited(_videoParamsSub?.cancel());
@@ -672,7 +833,9 @@ class SuperResolutionRuntime {
     _player = player;
     _videoController = videoController;
     _appliedMode = SuperResolutionMode.off;
+    _appliedTier = tier;
     _textureOverridden = false;
+    final bool expect = expectPlaying ?? player.state.playing;
     if (_bridgeFactory(player) == null) return;
 
     _logSub = player.stream.log.listen(
@@ -697,6 +860,8 @@ class SuperResolutionRuntime {
           videoController: videoController,
           mode: mode,
           tier: tier,
+          expectPlaying: expect,
+          allowAutoPause: allowAutoPause,
         ),
       );
       return;
@@ -715,6 +880,8 @@ class SuperResolutionRuntime {
           videoController: videoController,
           mode: mode,
           tier: tier,
+          expectPlaying: expect,
+          allowAutoPause: allowAutoPause,
         ),
       );
     });
@@ -728,18 +895,23 @@ class SuperResolutionRuntime {
     VideoController? videoController,
     required SuperResolutionMode mode,
     required SuperResolutionTier tier,
+    bool? expectPlaying,
+    bool allowAutoPause = true,
   }) {
     if (_disposed || !_supported) return Future<bool>.value(false);
-    // 同步停掉旧管线日志回退判定，避免 waitReady 期间迟到日志误杀新选择。
-    _appliedMode = SuperResolutionMode.off;
     final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
-    if (bridge == null) return Future<bool>.value(false);
+    if (bridge == null) {
+      _releaseBackgroundCompilePause();
+      return Future<bool>.value(false);
+    }
     unawaited(_pendingApplySub?.cancel());
     _pendingApplySub = null;
-
+    _invalidateBackgroundCompile();
+    _logFallbackSuppressed = true;
     final int gen = ++_generation;
     final VideoController? targetController =
         videoController ?? _videoController;
+    final bool expect = expectPlaying ?? player.state.playing;
     return _enqueueTask(() async {
       if (_disposed || gen != _generation) return false;
       bool ok = false;
@@ -751,6 +923,8 @@ class SuperResolutionRuntime {
           mode,
           tier,
           gen,
+          expect,
+          allowAutoPause,
         );
       } catch (_) {
         ok = false;
@@ -762,6 +936,9 @@ class SuperResolutionRuntime {
         // 已处于串行队列内，直接清理，避免再次入队造成自等死锁。
         await _cleanMpv(bridge, targetController);
         _appliedMode = SuperResolutionMode.off;
+        _appliedTier = tier;
+        _logFallbackSuppressed = false;
+        await _resumeBackgroundCompilePause();
         if (!_disposed) {
           onFallback?.call('超分辨率开启失败，已回退普通播放');
         }
@@ -832,22 +1009,28 @@ class SuperResolutionRuntime {
     SuperResolutionMode mode,
     SuperResolutionTier tier,
     int gen,
+    bool expectPlaying,
+    bool allowAutoPause,
   ) async {
     await bridge.waitReady();
     if (_disposed || gen != _generation || !_supported) return false;
 
-    // 拆除旧管线前停止按旧模式匹配错误日志，避免迟到日志误杀新选择。
-    _appliedMode = SuperResolutionMode.off;
-
     if (mode == SuperResolutionMode.off || mode.isHardware) {
       await _cleanMpv(bridge, controller);
-      if (mode == SuperResolutionMode.off || _disposed || gen != _generation) {
-        return mode == SuperResolutionMode.off;
+      if (_disposed || gen != _generation) return false;
+      if (mode == SuperResolutionMode.off) {
+        _appliedMode = SuperResolutionMode.off;
+        _appliedTier = tier;
+        _logFallbackSuppressed = false;
+        await _resumeBackgroundCompilePause();
+        return true;
       }
       final String? filter = buildD3d11VppFilter(mode, tier);
       if (filter == null) return false;
-      // 先标记生效中，滤镜初始化失败的首条 error 日志才能触发回退。
+      // 先标记生效中并放开日志回退，滤镜初始化失败的首条 error 日志才能触发回退。
       _appliedMode = mode;
+      _appliedTier = tier;
+      _logFallbackSuppressed = false;
       if (_disposed || gen != _generation) return false;
       await bridge.command(<String>[
         'no-osd',
@@ -860,6 +1043,7 @@ class SuperResolutionRuntime {
       if (!vf.contains('d3d11vpp')) {
         throw StateError('d3d11vpp 未出现在 vf 中');
       }
+      await _resumeBackgroundCompilePause();
       return true;
     }
 
@@ -872,10 +1056,6 @@ class SuperResolutionRuntime {
 
     final String cacheDir = await _resolveShaderCacheDir(mode, tier);
     if (_disposed || gen != _generation) return false;
-    await _removeVppFilter(bridge);
-    if (_disposed || gen != _generation) return false;
-    await _ensureShaderCache(bridge, cacheDir);
-    if (_disposed || gen != _generation) return false;
 
     final ({bool known, ({int width, int height})? size}) resolvedSize =
         await _resolveGlslTextureSize(player, bridge);
@@ -886,16 +1066,56 @@ class SuperResolutionRuntime {
         controller: controller,
         mode: mode,
         tier: tier,
+        expectPlaying: expectPlaying,
+        allowAutoPause: allowAutoPause,
         gen: gen,
       );
       return true;
     }
     final ({int width, int height})? targetSize = resolvedSize.size;
 
+    if (_shouldBackgroundCompile(mode) &&
+        targetSize != null &&
+        cacheDir.isNotEmpty) {
+      final bool warm = await _shaderCacheWarmChecker(
+        cacheDir,
+        mode,
+        tier,
+        names,
+        directory,
+        width: targetSize.width,
+        height: targetSize.height,
+        hwdec: _hwdecOption,
+      );
+      if (_disposed || gen != _generation) return false;
+      if (!warm) {
+        // 冷缓存：保留当前已生效的管线，后台 isolate 编译并写入缓存；
+        // 主播放器等缓存命中后再原子替换着色器列表。
+        return _startBackgroundCompile(
+          player: player,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          cacheDir: cacheDir,
+          targetSize: targetSize,
+          gen: gen,
+          expectPlaying: expectPlaying,
+          allowAutoPause: allowAutoPause,
+        );
+      }
+    }
+
+    // 快着色器、缓存命中的后台预编译着色器、或无需放大的片源直接下发。
+    await _removeVppFilter(bridge);
+    if (_disposed || gen != _generation) return false;
+    await _ensureShaderCache(bridge, cacheDir);
+    if (_disposed || gen != _generation) return false;
     return _applyGlslPipeline(
       bridge: bridge,
       controller: controller,
       mode: mode,
+      tier: tier,
       names: names,
       directory: directory,
       gen: gen,
@@ -907,13 +1127,16 @@ class SuperResolutionRuntime {
     required SuperResolutionMpvBridge bridge,
     required VideoController? controller,
     required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
     required List<String> names,
     required String directory,
     required int gen,
     required Future<({int width, int height})?> Function() resolveSize,
   }) async {
-    // 先标记生效中，首帧编译失败的首条 error 日志才能触发回退。
+    // 先标记生效中并放开日志回退，首帧编译失败的首条 error 日志才能触发回退。
     _appliedMode = mode;
+    _appliedTier = tier;
+    _logFallbackSuppressed = false;
     if (_disposed || gen != _generation) return false;
     // 单次原子替换列表，不先 clr 再 set，避免多触发一次渲染器重建与空着色器帧。
     await bridge.command(<String>[
@@ -932,8 +1155,201 @@ class SuperResolutionRuntime {
     if (_disposed || gen != _generation) return false;
     await _applyTextureSize(controller, size);
     if (_disposed || gen != _generation) return false;
+    await _resumeBackgroundCompilePause();
     return true;
   }
+
+  Future<bool> _startBackgroundCompile({
+    required Player player,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+    required List<String> names,
+    required String directory,
+    required String cacheDir,
+    required ({int width, int height}) targetSize,
+    required int gen,
+    required bool expectPlaying,
+    required bool allowAutoPause,
+    Set<String>? previousCacheFiles,
+  }) async {
+    if (_disposed || gen != _generation) return false;
+    final Set<String> cacheFilesBefore =
+        previousCacheFiles ?? await _snapshotMpvCacheFiles(cacheDir);
+    if (_disposed || gen != _generation) return false;
+    if (_media.trim().isEmpty) {
+      _pendingBackgroundCompile = _PendingBackgroundCompile(
+        gen: gen,
+        player: player,
+        mode: mode,
+        tier: tier,
+        names: names,
+        directory: directory,
+        cacheDir: cacheDir,
+        targetSize: targetSize,
+        expectPlaying: expectPlaying,
+        allowAutoPause: allowAutoPause,
+        previousCacheFiles: cacheFilesBefore,
+      );
+      return true;
+    }
+    if (allowAutoPause && expectPlaying) {
+      await _takeBackgroundCompilePause(player);
+      if (_disposed || gen != _generation) return false;
+    }
+    final Duration timeout =
+        _backgroundCompileTimeoutOverride ?? _artCnnCompileTimeout(tier);
+    final ShaderPrecompileRequest request = ShaderPrecompileRequest(
+      shaderPaths: names
+          .map((String name) => '$directory${Platform.pathSeparator}$name')
+          .toList(growable: false),
+      cacheDir: cacheDir,
+      media: _media,
+      width: targetSize.width,
+      height: targetSize.height,
+      hwdec: _hwdecOption,
+      libmpvPath: _libmpvPathOption,
+      timeout: timeout,
+      headers: _headers,
+      extraOptions: _extraOptions,
+    );
+    _setBackgroundCompiling(mode.label);
+    _precompileController.start(
+      request,
+      timeout: timeout,
+      onResult: (ShaderPrecompileResult result) => _onBackgroundCompileResult(
+        gen: gen,
+        mode: mode,
+        tier: tier,
+        names: names,
+        directory: directory,
+        cacheDir: cacheDir,
+        targetSize: targetSize,
+        previousCacheFiles: cacheFilesBefore,
+        result: result,
+      ),
+    );
+    return true;
+  }
+
+  void _onBackgroundCompileResult({
+    required int gen,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+    required List<String> names,
+    required String directory,
+    required String cacheDir,
+    required ({int width, int height}) targetSize,
+    required Set<String> previousCacheFiles,
+    required ShaderPrecompileResult result,
+  }) {
+    if (_disposed || gen != _generation) return;
+    _setBackgroundCompiling(null);
+    if (!result.success || !result.cacheWarmed) {
+      _logFallbackSuppressed = false;
+      final SuperResolutionMode fallbackMode = _appliedMode;
+      final SuperResolutionTier fallbackTier = _appliedTier;
+      unawaited(_resumeBackgroundCompilePause());
+      onBackgroundCompileFailed?.call(
+        '${mode.label} 着色器后台编译失败，已保持当前模式',
+        fallbackMode,
+        fallbackTier,
+      );
+      return;
+    }
+    unawaited(
+      _finishBackgroundCompileSuccess(
+        gen: gen,
+        mode: mode,
+        tier: tier,
+        names: names,
+        directory: directory,
+        cacheDir: cacheDir,
+        targetSize: targetSize,
+        previousCacheFiles: previousCacheFiles,
+      ),
+    );
+  }
+
+  Future<void> _finishBackgroundCompileSuccess({
+    required int gen,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+    required List<String> names,
+    required String directory,
+    required String cacheDir,
+    required ({int width, int height}) targetSize,
+    required Set<String> previousCacheFiles,
+  }) async {
+    if (_disposed || gen != _generation) return;
+    final Player? player = _player;
+    if (player == null) {
+      _logFallbackSuppressed = false;
+      await _resumeBackgroundCompilePause();
+      return;
+    }
+    final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
+    if (bridge == null) {
+      _logFallbackSuppressed = false;
+      await _resumeBackgroundCompilePause();
+      return;
+    }
+    if (cacheDir.isNotEmpty) {
+      await _shaderCacheWarmMarker(
+        cacheDir,
+        mode,
+        tier,
+        names,
+        directory,
+        width: targetSize.width,
+        height: targetSize.height,
+        hwdec: _hwdecOption,
+        previousCacheFiles: previousCacheFiles,
+      );
+    }
+    if (_disposed || gen != _generation) return;
+    final bool ok = await _enqueueTask(() async {
+      if (_disposed || gen != _generation) return false;
+      await bridge.waitReady();
+      if (_disposed || gen != _generation) return false;
+      await _ensureShaderCache(bridge, cacheDir);
+      if (_disposed || gen != _generation) return false;
+      await _removeVppFilter(bridge);
+      if (_disposed || gen != _generation) return false;
+      return _applyGlslPipeline(
+        bridge: bridge,
+        controller: _videoController,
+        mode: mode,
+        tier: tier,
+        names: names,
+        directory: directory,
+        gen: gen,
+        resolveSize: () async {
+          final ({bool known, ({int width, int height})? size}) currentSize =
+              await _resolveGlslTextureSize(player, bridge);
+          return currentSize.known ? currentSize.size : targetSize;
+        },
+      );
+    });
+    if (!ok && !_disposed && gen == _generation) {
+      await _enqueueTask(() async {
+        if (_disposed) return false;
+        await _cleanMpv(bridge, _videoController);
+        _appliedMode = SuperResolutionMode.off;
+        _appliedTier = tier;
+        _logFallbackSuppressed = false;
+        await _resumeBackgroundCompilePause();
+        return true;
+      });
+      if (!_disposed && gen == _generation) {
+        onFallback?.call('超分辨率开启失败，已回退普通播放');
+      }
+    }
+  }
+
+  Duration _artCnnCompileTimeout(SuperResolutionTier tier) =>
+      tier == SuperResolutionTier.quality
+      ? const Duration(minutes: 5)
+      : const Duration(seconds: 90);
 
   Future<({bool known, ({int width, int height})? size})>
   _resolveGlslTextureSize(
@@ -963,6 +1379,8 @@ class SuperResolutionRuntime {
     required VideoController? controller,
     required SuperResolutionMode mode,
     required SuperResolutionTier tier,
+    required bool expectPlaying,
+    required bool allowAutoPause,
     required int gen,
   }) {
     unawaited(_pendingApplySub?.cancel());
@@ -975,6 +1393,8 @@ class SuperResolutionRuntime {
           videoController: controller,
           mode: mode,
           tier: tier,
+          expectPlaying: expectPlaying,
+          allowAutoPause: allowAutoPause,
         ),
       );
     }
@@ -1015,6 +1435,24 @@ class SuperResolutionRuntime {
       return dir;
     } catch (_) {
       return '';
+    }
+  }
+
+  Future<Set<String>> _snapshotMpvCacheFiles(String cacheDir) async {
+    try {
+      if (cacheDir.trim().isEmpty) return <String>{};
+      final Directory cache = Directory(
+        cacheDir.replaceAll('/', Platform.pathSeparator),
+      );
+      if (!cache.existsSync()) return <String>{};
+      final Set<String> names = <String>{};
+      for (final FileSystemEntity entity in cache.listSync()) {
+        if (entity is! File) continue;
+        names.add(entity.path.split(Platform.pathSeparator).last);
+      }
+      return names;
+    } catch (_) {
+      return <String>{};
     }
   }
 
@@ -1090,6 +1528,7 @@ class SuperResolutionRuntime {
 
   void _onLog(Player player, PlayerLog event) {
     if (_disposed ||
+        _logFallbackSuppressed ||
         !identical(_player, player) ||
         _appliedMode == SuperResolutionMode.off ||
         !(event.level.contains('error') || event.level == 'fatal')) {
@@ -1099,7 +1538,8 @@ class SuperResolutionRuntime {
     final String lower = text.toLowerCase();
     if (_appliedMode.isGlsl) {
       // 纯缓存读写失败不回退，但编译错误即使提到缓存路径也必须回退。
-      final bool cacheOnly = lower.contains('cache') &&
+      final bool cacheOnly =
+          lower.contains('cache') &&
           !lower.contains('compile') &&
           !lower.contains('shaderc') &&
           !lower.contains('d3dcompile') &&
@@ -1133,12 +1573,15 @@ class SuperResolutionRuntime {
         : _bridgeFactory(player);
     // 同步置 off 作为防重入守卫，并作废正在执行的 apply。
     _appliedMode = SuperResolutionMode.off;
+    _logFallbackSuppressed = false;
     final int fallbackGen = ++_generation;
     unawaited(_pendingApplySub?.cancel());
     _pendingApplySub = null;
+    _invalidateBackgroundCompile();
     _enqueueTask(() async {
       if (_disposed) return false;
       if (bridge != null) await _cleanMpv(bridge, controller);
+      await _resumeBackgroundCompilePause();
       if (!_disposed && fallbackGen == _generation) {
         onFallback?.call(message);
       }
@@ -1151,6 +1594,12 @@ class SuperResolutionRuntime {
     _disposed = true;
     _generation++;
     _appliedMode = SuperResolutionMode.off;
+    _appliedTier = SuperResolutionTier.performance;
+    _pausedForBackgroundCompile = false;
+    _backgroundCompilePausedPlayer = null;
+    _backgroundCompilingShader = null;
+    _pendingBackgroundCompile = null;
+    _precompileController.dispose();
     unawaited(_logSub?.cancel());
     unawaited(_videoParamsSub?.cancel());
     unawaited(_pendingApplySub?.cancel());
@@ -1161,4 +1610,32 @@ class SuperResolutionRuntime {
     _player = null;
     _videoController = null;
   }
+}
+
+class _PendingBackgroundCompile {
+  const _PendingBackgroundCompile({
+    required this.gen,
+    required this.player,
+    required this.mode,
+    required this.tier,
+    required this.names,
+    required this.directory,
+    required this.cacheDir,
+    required this.targetSize,
+    required this.expectPlaying,
+    required this.allowAutoPause,
+    required this.previousCacheFiles,
+  });
+
+  final int gen;
+  final Player player;
+  final SuperResolutionMode mode;
+  final SuperResolutionTier tier;
+  final List<String> names;
+  final String directory;
+  final String cacheDir;
+  final ({int width, int height}) targetSize;
+  final bool expectPlaying;
+  final bool allowAutoPause;
+  final Set<String> previousCacheFiles;
 }
