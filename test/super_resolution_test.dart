@@ -1,14 +1,19 @@
 import 'dart:io';
 
+import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/player/super_resolution.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    superResolutionModeNotifier.value = 'off';
+    superResolutionTierNotifier.value = 'performance';
   });
 
   tearDown(() {
@@ -258,6 +263,44 @@ void main() {
         superResolutionBackgroundCompileSupported(SuperResolutionMode.artCnn),
         isFalse,
       );
+    });
+  });
+
+  group('超分偏好平台门禁', () {
+    test('不支持平台不恢复开启偏好', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+        'playback.superResolutionTier.v1': 'quality',
+      });
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      await loadPlaybackPrefs();
+      expect(superResolutionModeNotifier.value, 'off');
+      expect(superResolutionTierNotifier.value, 'performance');
+    });
+
+    test('不支持平台不保存开启状态', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      await saveSuperResolutionMode('art_cnn');
+      expect(superResolutionModeNotifier.value, 'off');
+      await saveSuperResolutionTier('quality');
+      expect(superResolutionTierNotifier.value, 'performance');
+    });
+
+    test('Windows 正常恢复并保存超分偏好', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+        'playback.superResolutionTier.v1': 'quality',
+      });
+      await loadPlaybackPrefs();
+      expect(superResolutionModeNotifier.value, 'art_cnn');
+      expect(superResolutionTierNotifier.value, 'quality');
+      await saveSuperResolutionMode('anime4k');
+      await saveSuperResolutionTier('performance');
+      expect(superResolutionModeNotifier.value, 'anime4k');
+      expect(superResolutionTierNotifier.value, 'performance');
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('playback.superResolutionMode.v1'), 'anime4k');
+      expect(prefs.getString('playback.superResolutionTier.v1'), 'performance');
     });
   });
 }

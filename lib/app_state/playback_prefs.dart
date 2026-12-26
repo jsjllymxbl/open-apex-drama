@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../player/super_resolution.dart';
 import '../services/device_profile.dart';
 
 /// 全局播放偏好：倍速、自动连播、默认清晰度、桌面预加载。
@@ -75,7 +76,17 @@ const String _kDefinitionKey = 'playback.definition.v1';
 const String _windowsPreloadKey = 'playback.windowsPreload.v1';
 const String _kSurfaceCompatKey = 'playback.surfaceTextureCompat.v1';
 const String _kPortraitControlsKey = 'playback.portraitControls.v1';
+const String _kSrModeKey = 'playback.superResolutionMode.v1';
+const String _kSrTierKey = 'playback.superResolutionTier.v1';
 bool windowsPreloadEnabled = true;
+
+/// 超分偏好字符串 key（默认关闭、性能档）；枚举解析在 `player/super_resolution.dart`。
+final ValueNotifier<String> superResolutionModeNotifier = ValueNotifier<String>(
+  'off',
+);
+final ValueNotifier<String> superResolutionTierNotifier = ValueNotifier<String>(
+  'performance',
+);
 
 /// 桌面端下一集预加载：只用 desktop 播放链路，设置页按平台展示。
 /// 非 Windows（macOS）不读该值，保持播放页原有行为。
@@ -147,6 +158,23 @@ Future<void> loadPlaybackPrefs() async {
     if (rate != null && rate > 0) {
       playbackRateNotifier.value = rate;
     }
+    if (superResolutionSupported) {
+      final SuperResolutionMode mode = SuperResolutionMode.fromStorage(
+        prefs.getString(_kSrModeKey),
+      );
+      final bool modeAvailable =
+          mode == SuperResolutionMode.off ||
+          superResolutionModeSupportedForPlatform(defaultTargetPlatform, mode);
+      superResolutionModeNotifier.value = modeAvailable
+          ? mode.storageValue
+          : SuperResolutionMode.off.storageValue;
+      superResolutionTierNotifier.value = SuperResolutionTier.fromStorage(
+        prefs.getString(_kSrTierKey),
+      ).storageValue;
+    } else {
+      superResolutionModeNotifier.value = 'off';
+      superResolutionTierNotifier.value = 'performance';
+    }
   } catch (_) {
     playbackRateNotifier.value = kDefaultPlaybackRate;
     autoPlayNotifier.value = true;
@@ -154,6 +182,47 @@ Future<void> loadPlaybackPrefs() async {
     portraitControlsModeNotifier.value = kDefaultPortraitControlsMode;
     _surfaceTextureCompatConfigured = false;
     surfaceTextureCompatNotifier.value = false;
+    superResolutionModeNotifier.value = 'off';
+    superResolutionTierNotifier.value = 'performance';
+  }
+}
+
+/// 记住超分模式选择（仅支持超分的平台消费）。
+Future<void> saveSuperResolutionMode(String mode) async {
+  final SuperResolutionMode parsed = SuperResolutionMode.fromStorage(mode);
+  final bool available =
+      superResolutionSupported &&
+      (parsed == SuperResolutionMode.off ||
+          superResolutionModeSupportedForPlatform(
+            defaultTargetPlatform,
+            parsed,
+          ));
+  if (!available) {
+    superResolutionModeNotifier.value = 'off';
+    return;
+  }
+  superResolutionModeNotifier.value = parsed.storageValue;
+  try {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kSrModeKey, parsed.storageValue);
+  } catch (_) {
+    // 落盘失败不影响本次播放。
+  }
+}
+
+/// 记住超分档位（performance / quality）。
+Future<void> saveSuperResolutionTier(String tier) async {
+  if (!superResolutionSupported) {
+    superResolutionTierNotifier.value = 'performance';
+    return;
+  }
+  final SuperResolutionTier parsed = SuperResolutionTier.fromStorage(tier);
+  superResolutionTierNotifier.value = parsed.storageValue;
+  try {
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kSrTierKey, parsed.storageValue);
+  } catch (_) {
+    // 落盘失败不影响本次播放。
   }
 }
 
