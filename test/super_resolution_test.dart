@@ -831,7 +831,9 @@ void main() {
       expect(states, <String>['ArtCNN']);
       expect(bridge.props['glsl-shaders'], isEmpty);
       final ShaderPrecompileRequest request = backend.requests.single;
-      expect(request.shaderPaths, <String>[r'C:\shaders\ArtCNN_C4F16.glsl']);
+      expect(request.shaderPaths, <String>[
+        'C:\\shaders${Platform.pathSeparator}ArtCNN_C4F16.glsl',
+      ]);
       expect(request.cacheDir, 'C:/cache/art_cnn/performance');
       expect(request.media, 'https://example.com/v.mp4');
       expect(request.width, 2560);
