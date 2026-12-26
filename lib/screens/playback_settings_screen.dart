@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../app_state/boss_key_prefs.dart';
 import '../app_state/danmaku_prefs.dart';
 import '../app_state/playback_prefs.dart';
+import '../player/super_resolution.dart';
 import '../services/device_profile.dart';
 import '../theme/app_colors.dart';
 import '../widgets/ambient_glow.dart';
@@ -156,6 +157,25 @@ class _PlaybackSettingsScreenState extends State<PlaybackSettingsScreen> {
                           ),
                         ),
                       ],
+                    ),
+                  ],
+                  // 超分辨率设置只在 superResolutionSupported 支持的平台成立（issue #141）
+                  if (superResolutionSupported) ...<Widget>[
+                    if (Platform.isWindows)
+                      const SizedBox(height: 12)
+                    else ...<Widget>[
+                      const SizedBox(height: 16),
+                      const SettingsSectionTitle(text: '画面与性能'),
+                    ],
+                    const _SuperResolutionPrefsGroup(),
+                    const SizedBox(height: 12),
+                    Text(
+                      '播放页里的超分入口与这里共用同一份设置，改任意一处都会同步。',
+                      style: TextStyle(
+                        fontSize: 11,
+                        height: 1.5,
+                        color: context.colors.textTertiary,
+                      ),
                     ),
                   ],
                   // 老板键只在桌面窗口体系成立（全局热键 + 隐藏窗口），
@@ -428,6 +448,101 @@ class _DanmakuPrefsGroup extends StatelessWidget {
   }
 }
 
+/// 超分偏好：模式 / 档位（与播放页超分弹窗同一份数据）。
+class _SuperResolutionPrefsGroup extends StatelessWidget {
+  const _SuperResolutionPrefsGroup();
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    return ValueListenableBuilder<String>(
+      valueListenable: superResolutionModeNotifier,
+      builder: (BuildContext context, String modeValue, _) {
+        final SuperResolutionMode storedMode = SuperResolutionMode.fromStorage(
+          modeValue,
+        );
+        return ValueListenableBuilder<String>(
+          valueListenable: superResolutionTierNotifier,
+          builder: (BuildContext context, String tierValue, _) {
+            final SuperResolutionTier selectedTier =
+                SuperResolutionTier.fromStorage(tierValue);
+            final List<SuperResolutionMode> modes = <SuperResolutionMode>[
+              SuperResolutionMode.off,
+              for (final SuperResolutionMode mode in SuperResolutionMode.values)
+                if (mode != SuperResolutionMode.off &&
+                    superResolutionModeSupportedForPlatform(
+                      defaultTargetPlatform,
+                      mode,
+                    ))
+                  mode,
+            ];
+            final SuperResolutionMode selectedMode = modes.contains(storedMode)
+                ? storedMode
+                : SuperResolutionMode.off;
+            return SettingsGroup(
+              children: <Widget>[
+                SettingTile(
+                  icon: Icons.auto_awesome_rounded,
+                  title: '超分辨率',
+                  showDivider: false,
+                  trailing: Text(
+                    selectedMode.label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.2,
+                      color: colors.textSecondary,
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      _PrefLabel(text: '模式', colors: colors),
+                      _ChoiceGrid<SuperResolutionMode>(
+                        choices: <({String label, SuperResolutionMode value})>[
+                          for (final SuperResolutionMode mode in modes)
+                            (label: mode.label, value: mode),
+                        ],
+                        selected: selectedMode,
+                        onSelected: (SuperResolutionMode mode) => unawaited(
+                          saveSuperResolutionMode(mode.storageValue),
+                        ),
+                      ),
+                      _PrefLabel(text: '档位', colors: colors),
+                      _ChoiceGrid<SuperResolutionTier>(
+                        choices: <({String label, SuperResolutionTier value})>[
+                          for (final SuperResolutionTier tier
+                              in SuperResolutionTier.values)
+                            (label: tier.label, value: tier),
+                        ],
+                        selected: selectedTier,
+                        onSelected: (SuperResolutionTier tier) => unawaited(
+                          saveSuperResolutionTier(tier.storageValue),
+                        ),
+                        columns: 2,
+                      ),
+                      Text(
+                        selectedMode.description,
+                        style: TextStyle(
+                          fontSize: 11,
+                          height: 1.5,
+                          color: colors.textTertiary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
 class _PrefLabel extends StatelessWidget {
   const _PrefLabel({required this.text, required this.colors});
 
@@ -482,6 +597,56 @@ class _ChoiceRow<T> extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// 多行等宽档位网格：超分模式较多时按固定列数换行，避免窄屏挤压。
+class _ChoiceGrid<T> extends StatelessWidget {
+  const _ChoiceGrid({
+    required this.choices,
+    required this.selected,
+    required this.onSelected,
+    this.columns = 3,
+  });
+
+  final List<({String label, T value})> choices;
+  final T selected;
+  final ValueChanged<T> onSelected;
+  final int columns;
+
+  @override
+  Widget build(BuildContext context) {
+    if (choices.isEmpty) return const SizedBox.shrink();
+    final int columnCount = columns < 1 ? 1 : columns;
+    final List<Widget> rows = <Widget>[];
+    for (int start = 0; start < choices.length; start += columnCount) {
+      final int end = start + columnCount > choices.length
+          ? choices.length
+          : start + columnCount;
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Row(
+            children: <Widget>[
+              for (int i = 0; i < columnCount; i++)
+                Expanded(
+                  child: Padding(
+                    padding: EdgeInsets.only(left: i == 0 ? 0 : 8),
+                    child: i < end - start
+                        ? _ChoiceButton(
+                            label: choices[start + i].label,
+                            selected: choices[start + i].value == selected,
+                            onTap: () => onSelected(choices[start + i].value),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+    return Column(children: rows);
   }
 }
 

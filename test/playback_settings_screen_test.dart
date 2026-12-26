@@ -2,6 +2,7 @@ import 'package:apexduanju/app_state/danmaku_prefs.dart';
 import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/screens/playback_settings_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,6 +16,8 @@ void main() {
     autoPlayNotifier.value = true;
     danmakuEnabledNotifier.value = true;
     danmakuSettingsNotifier.value = const DanmakuSettings();
+    superResolutionModeNotifier.value = 'off';
+    superResolutionTierNotifier.value = 'performance';
   });
 
   Future<void> pumpScreen(WidgetTester tester) async {
@@ -98,6 +101,67 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(danmakuSettingsNotifier.value.fontSize, 19);
+  });
+
+  testWidgets('支持超分的平台在画面与性能展示超分设置并可落盘', (WidgetTester tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    try {
+      await pumpScreen(tester);
+
+      expect(find.text('画面与性能'), findsOneWidget);
+      expect(find.text('超分辨率'), findsOneWidget);
+      expect(find.text('RTX VSR'), findsOneWidget);
+      expect(find.text('Intel VSR'), findsOneWidget);
+      expect(find.text('ArtCNN'), findsOneWidget);
+      expect(find.text('Anime4K'), findsOneWidget);
+      expect(find.text('FSRCNN'), findsOneWidget);
+      expect(find.text('性能'), findsOneWidget);
+      expect(find.text('画质'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('ArtCNN'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('ArtCNN'));
+      await tester.pumpAndSettle();
+
+      expect(superResolutionModeNotifier.value, 'art_cnn');
+      expect(find.textContaining('后台编译'), findsOneWidget);
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('playback.superResolutionMode.v1'), 'art_cnn');
+
+      await tester.ensureVisible(find.text('画质'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+
+      expect(superResolutionTierNotifier.value, 'quality');
+      expect(prefs.getString('playback.superResolutionTier.v1'), 'quality');
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('不支持超分的平台不展示超分设置', (WidgetTester tester) async {
+    await pumpScreen(tester);
+
+    expect(find.text('超分辨率'), findsNothing);
+    expect(find.text('RTX VSR'), findsNothing);
+    expect(find.text('ArtCNN'), findsNothing);
+  });
+
+  testWidgets('Windows 窄屏超分设置不溢出', (WidgetTester tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    try {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await pumpScreen(tester);
+
+      await tester.ensureVisible(find.text('超分辨率'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
   test('新偏好启动加载时恢复，脏值回落默认', () async {

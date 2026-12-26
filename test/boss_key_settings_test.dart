@@ -13,6 +13,15 @@ Finder _switchFor(String title) => find.descendant(
   matching: find.byType(Switch),
 );
 
+Future<void> _scrollTo(WidgetTester tester, Finder finder) async {
+  await tester.scrollUntilVisible(
+    finder,
+    200,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.pumpAndSettle();
+}
+
 Future<void> _runDesktopSettingsTest(WidgetTester tester) async {
   tester.view.physicalSize = const Size(800, 600);
   tester.view.devicePixelRatio = 1;
@@ -23,6 +32,7 @@ Future<void> _runDesktopSettingsTest(WidgetTester tester) async {
   );
   await tester.pumpAndSettle();
 
+  await _scrollTo(tester, find.widgetWithText(SettingTile, '老板键'));
   expect(find.text('老板键'), findsWidgets);
   await tester.ensureVisible(_switchFor('老板键'));
   await tester.pumpAndSettle();
@@ -80,6 +90,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // 默认组合展示在组合键行。
+      await _scrollTo(tester, find.text('组合键'));
       expect(find.text('Ctrl+Alt+B'), findsOneWidget);
 
       await tester.ensureVisible(find.text('组合键'));
