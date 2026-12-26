@@ -312,6 +312,7 @@ class _NativeSuperResolutionBridge implements SuperResolutionMpvBridge {
 typedef SuperResolutionBridgeFactory = SuperResolutionMpvBridge? Function(
   Player player,
 );
+typedef ShaderFilePreparer = Future<String> Function(List<String> names);
 typedef TextureSizeSetter = Future<void> Function(
   VideoController? controller,
   int? width,
@@ -337,14 +338,17 @@ SuperResolutionMpvBridge? _defaultBridgeFactory(Player player) {
 class SuperResolutionRuntime {
   SuperResolutionRuntime({
     SuperResolutionBridgeFactory? bridgeFactory,
+    ShaderFilePreparer? shaderPreparer,
     TextureSizeSetter? textureSizeSetter,
     this.onFallback,
   }) : _supported = superResolutionSupported,
        _bridgeFactory = bridgeFactory ?? _defaultBridgeFactory,
+       _shaderPreparer = shaderPreparer ?? prepareSuperResolutionShaders,
        _textureSizeSetter = textureSizeSetter ?? _defaultTextureSizeSetter;
 
   final bool _supported;
   final SuperResolutionBridgeFactory _bridgeFactory;
+  final ShaderFilePreparer _shaderPreparer;
   final TextureSizeSetter _textureSizeSetter;
 
   /// 自动回退并清理完成后回调（参数为展示给用户的提示文案）。
@@ -560,10 +564,8 @@ class SuperResolutionRuntime {
 
     if (mode == SuperResolutionMode.off || mode.isHardware) {
       await _cleanMpv(bridge, controller);
-      if (_disposed || gen != _generation) return false;
-      if (mode == SuperResolutionMode.off) {
-        _appliedMode = SuperResolutionMode.off;
-        return true;
+      if (mode == SuperResolutionMode.off || _disposed || gen != _generation) {
+        return mode == SuperResolutionMode.off;
       }
       final String? filter = buildD3d11VppFilter(mode, tier);
       if (filter == null) return false;
@@ -583,7 +585,133 @@ class SuperResolutionRuntime {
       }
       return true;
     }
-    return false;
+
+    final List<String> names = shaderAssetNamesFor(mode, tier);
+    final String directory = await _shaderPreparer(names);
+    if (_disposed || gen != _generation) return false;
+    if (directory.trim().isEmpty || names.isEmpty) {
+      throw StateError('着色器目录不可用');
+    }
+
+    await _removeVppFilter(bridge);
+    if (_disposed || gen != _generation) return false;
+
+    final ({bool known, ({int width, int height})? size}) resolvedSize =
+        await _resolveGlslTextureSize(player, bridge);
+    if (_disposed || gen != _generation) return false;
+    if (!resolvedSize.known) {
+      _deferApplyUntilVideoSize(
+        player: player,
+        controller: controller,
+        mode: mode,
+        tier: tier,
+        gen: gen,
+      );
+      return true;
+    }
+    final ({int width, int height})? targetSize = resolvedSize.size;
+
+    return _applyGlslPipeline(
+      bridge: bridge,
+      controller: controller,
+      mode: mode,
+      names: names,
+      directory: directory,
+      gen: gen,
+      resolveSize: () async => targetSize,
+    );
+  }
+
+  Future<bool> _applyGlslPipeline({
+    required SuperResolutionMpvBridge bridge,
+    required VideoController? controller,
+    required SuperResolutionMode mode,
+    required List<String> names,
+    required String directory,
+    required int gen,
+    required Future<({int width, int height})?> Function() resolveSize,
+  }) async {
+    // 先标记生效中，首帧编译失败的首条 error 日志才能触发回退。
+    _appliedMode = mode;
+    if (_disposed || gen != _generation) return false;
+    // 单次原子替换列表，不先 clr 再 set，避免多触发一次渲染器重建与空着色器帧。
+    await bridge.command(<String>[
+      'no-osd',
+      'change-list',
+      'glsl-shaders',
+      'set',
+      buildWindowsShaderList(directory, names),
+    ]);
+    if (_disposed || gen != _generation) return false;
+    final String loaded = await bridge.getProperty('glsl-shaders');
+    if (!loaded.contains(names.first)) {
+      throw StateError('着色器列表未生效');
+    }
+    final ({int width, int height})? size = await resolveSize();
+    if (_disposed || gen != _generation) return false;
+    await _applyTextureSize(controller, size);
+    if (_disposed || gen != _generation) return false;
+    return true;
+  }
+
+  Future<({bool known, ({int width, int height})? size})>
+  _resolveGlslTextureSize(
+    Player player,
+    SuperResolutionMpvBridge bridge,
+  ) async {
+    int? w = player.state.videoParams.dw;
+    int? h = player.state.videoParams.dh;
+    int rotate = player.state.videoParams.rotate ?? 0;
+    if (w == null || h == null || w <= 0 || h <= 0) {
+      w = int.tryParse(await bridge.getProperty('dwidth'));
+      h = int.tryParse(await bridge.getProperty('dheight'));
+      rotate =
+          int.tryParse(await bridge.getProperty('video-params/rotate')) ??
+          rotate;
+    }
+    final bool known = w != null && h != null && w > 0 && h > 0;
+    if (!known) return (known: false, size: null);
+    return (
+      known: true,
+      size: superResolutionTextureSize(w, h, rotate: rotate),
+    );
+  }
+
+  void _deferApplyUntilVideoSize({
+    required Player player,
+    required VideoController? controller,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+    required int gen,
+  }) {
+    unawaited(_pendingApplySub?.cancel());
+    _pendingApplySub = null;
+    void reapply() {
+      if (_disposed || gen != _generation) return;
+      unawaited(
+        apply(
+          player: player,
+          videoController: controller,
+          mode: mode,
+          tier: tier,
+        ),
+      );
+    }
+
+    final VideoParams current = player.state.videoParams;
+    if ((current.dw ?? 0) > 0 && (current.dh ?? 0) > 0) {
+      reapply();
+      return;
+    }
+    StreamSubscription<VideoParams>? pending;
+    pending = player.stream.videoParams.listen((VideoParams p) {
+      final int dw = p.dw ?? 0, dh = p.dh ?? 0;
+      if (dw <= 0 || dh <= 0) return;
+      unawaited(pending?.cancel());
+      if (identical(_pendingApplySub, pending)) _pendingApplySub = null;
+      reapply();
+    });
+    _pendingApplySub = pending;
   }
 
   Future<void> _removeVppFilter(SuperResolutionMpvBridge bridge) async {

@@ -334,6 +334,14 @@ void main() {
         isFalse,
       );
     });
+
+    test('非 Windows 平台不准备着色器', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      expect(
+        await prepareSuperResolutionShaders(<String>['ArtCNN_C4F16.glsl']),
+        '',
+      );
+    });
   });
 
   group('超分偏好平台门禁', () {
@@ -444,6 +452,72 @@ void main() {
       await _waitFor(() => fallbacks.length == 1);
       expect(fallbacks.single, contains('硬件超分不可用'));
       expect(bridge.props['vf'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('运行期 shader 错误日志仍触发快着色器回退', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+        bridgeFactory: (_) => bridge,
+        shaderPreparer: (_) async => r'C:\shaders',
+        textureSizeSetter: (_, _, _) async {},
+        onFallback: fallbacks.add,
+      );
+      final _LogFakePlatformPlayer platform = _LogFakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.anime4k,
+        tier: SuperResolutionTier.performance,
+      );
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('Anime4K'),
+      );
+      platform.emitLog('error', 'shaderc output:\nerror: syntax error');
+      await _waitFor(() => fallbacks.length == 1);
+      expect(fallbacks.single, contains('普通播放'));
+      expect(bridge.props['glsl-shaders'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('change-list 返回前到达的 shader 错误日志也会触发回退', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+        bridgeFactory: (_) => bridge,
+        shaderPreparer: (_) async => r'C:\shaders',
+        textureSizeSetter: (_, _, _) async {},
+        onFallback: fallbacks.add,
+      );
+      final _LogFakePlatformPlayer platform = _LogFakePlatformPlayer();
+      bridge.onCommand = (List<String> args) async {
+        if (args.length < 4 ||
+            args[1] != 'change-list' ||
+            args[2] != 'glsl-shaders' ||
+            args[3] != 'set') {
+          return;
+        }
+        platform.emitLog('error', 'shaderc output: error: compile failed');
+        await Future<void>.delayed(Duration.zero);
+      };
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.anime4k,
+        tier: SuperResolutionTier.performance,
+      );
+      await _waitFor(() => fallbacks.length == 1);
+      expect(fallbacks.single, contains('普通播放'));
+      expect(bridge.props['glsl-shaders'], isEmpty);
       runtime.dispose();
       await player.dispose();
     });
