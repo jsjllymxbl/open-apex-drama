@@ -17,6 +17,7 @@ class _FakeMpvBridge implements SuperResolutionMpvBridge {
     'dwidth': '1280',
     'dheight': '720',
   };
+  final List<String> propertySets = <String>[];
   Future<void> Function()? onWaitReady;
   Future<void> Function(List<String> args)? onCommand;
   bool failOnVfAppend = false;
@@ -52,6 +53,12 @@ class _FakeMpvBridge implements SuperResolutionMpvBridge {
 
   @override
   Future<String> getProperty(String property) async => props[property] ?? '';
+
+  @override
+  Future<void> setProperty(String property, String value) async {
+    propertySets.add(property);
+    props[property] = value;
+  }
 }
 
 class _LogFakePlatformPlayer extends FakePlatformPlayer {
@@ -335,12 +342,36 @@ void main() {
       );
     });
 
+    test('按模式档位生成独立缓存目录并规范化分隔符', () {
+      expect(
+        shaderCacheDirectoryFor(
+          r'C:\cache\\',
+          SuperResolutionMode.artCnn,
+          SuperResolutionTier.performance,
+        ),
+        'C:/cache/art_cnn/performance',
+      );
+      expect(
+        shaderCacheDirectoryFor(
+          '',
+          SuperResolutionMode.artCnn,
+          SuperResolutionTier.performance,
+        ),
+        '',
+      );
+    });
+
     test('非 Windows 平台不准备着色器', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       expect(
         await prepareSuperResolutionShaders(<String>['ArtCNN_C4F16.glsl']),
         '',
       );
+    });
+
+    test('非 Windows 平台不准备缓存目录', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      expect(await prepareShaderCacheDirectory(), '');
     });
   });
 
@@ -462,6 +493,7 @@ void main() {
       final SuperResolutionRuntime runtime = SuperResolutionRuntime(
         bridgeFactory: (_) => bridge,
         shaderPreparer: (_) async => r'C:\shaders',
+        shaderCacheDirProvider: () async => 'C:/cache',
         textureSizeSetter: (_, _, _) async {},
         onFallback: fallbacks.add,
       );
@@ -492,6 +524,7 @@ void main() {
       final SuperResolutionRuntime runtime = SuperResolutionRuntime(
         bridgeFactory: (_) => bridge,
         shaderPreparer: (_) async => r'C:\shaders',
+        shaderCacheDirProvider: () async => 'C:/cache',
         textureSizeSetter: (_, _, _) async {},
         onFallback: fallbacks.add,
       );
@@ -518,6 +551,35 @@ void main() {
       await _waitFor(() => fallbacks.length == 1);
       expect(fallbacks.single, contains('普通播放'));
       expect(bridge.props['glsl-shaders'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('缓存目录仅分隔符/尾斜杠不同不重复设置属性', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      bridge.props['gpu-shader-cache-dir'] = r'C:\cache\anime4k\performance\';
+      bridge.props['gpu-shader-cache'] = 'yes';
+      final SuperResolutionRuntime runtime = SuperResolutionRuntime(
+        bridgeFactory: (_) => bridge,
+        shaderPreparer: (_) async => r'C:\shaders',
+        shaderCacheDirProvider: () async => 'C:/cache',
+        textureSizeSetter: (_, _, _) async {},
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.anime4k,
+        tier: SuperResolutionTier.performance,
+      );
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('Anime4K'),
+      );
+      expect(bridge.propertySets, isNot(contains('gpu-shader-cache-dir')));
+      expect(bridge.propertySets, isNot(contains('gpu-shader-cache')));
       runtime.dispose();
       await player.dispose();
     });

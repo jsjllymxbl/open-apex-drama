@@ -285,10 +285,39 @@ Future<String> prepareSuperResolutionShaders(List<String> assetNames) async {
   return target.path;
 }
 
+/// 持久化 GPU 着色器字节码缓存目录（用户可写，跨 Player 实例与重启复用）。
+Future<String> prepareShaderCacheDirectory() async {
+  if (!superResolutionSupported) return '';
+  final Directory support = await getApplicationSupportDirectory();
+  final Directory dir = Directory(
+    '${support.path}${Platform.pathSeparator}SR_shaders'
+    '${Platform.pathSeparator}cache',
+  );
+  if (!await dir.exists()) {
+    await dir.create(recursive: true);
+  }
+  return dir.path.replaceAll('\\', '/');
+}
+
+/// 按模式/档位隔离的着色器缓存目录；不同模式/档位互不共享缓存文件。
+String shaderCacheDirectoryFor(
+  String baseDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+) {
+  String normalized = baseDir.trim().replaceAll('\\', '/');
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
+  if (normalized.isEmpty) return '';
+  return '$normalized/${mode.storageValue}/${tier.storageValue}';
+}
+
 abstract class SuperResolutionMpvBridge {
   Future<void> waitReady();
   Future<void> command(List<String> args);
   Future<String> getProperty(String property);
+  Future<void> setProperty(String property, String value);
 }
 
 class _NativeSuperResolutionBridge implements SuperResolutionMpvBridge {
@@ -307,12 +336,17 @@ class _NativeSuperResolutionBridge implements SuperResolutionMpvBridge {
 
   @override
   Future<String> getProperty(String property) => _native.getProperty(property);
+
+  @override
+  Future<void> setProperty(String property, String value) =>
+      _native.setProperty(property, value);
 }
 
 typedef SuperResolutionBridgeFactory = SuperResolutionMpvBridge? Function(
   Player player,
 );
 typedef ShaderFilePreparer = Future<String> Function(List<String> names);
+typedef ShaderCacheDirProvider = Future<String> Function();
 typedef TextureSizeSetter = Future<void> Function(
   VideoController? controller,
   int? width,
@@ -339,16 +373,20 @@ class SuperResolutionRuntime {
   SuperResolutionRuntime({
     SuperResolutionBridgeFactory? bridgeFactory,
     ShaderFilePreparer? shaderPreparer,
+    ShaderCacheDirProvider? shaderCacheDirProvider,
     TextureSizeSetter? textureSizeSetter,
     this.onFallback,
   }) : _supported = superResolutionSupported,
        _bridgeFactory = bridgeFactory ?? _defaultBridgeFactory,
        _shaderPreparer = shaderPreparer ?? prepareSuperResolutionShaders,
+       _shaderCacheDirProvider =
+           shaderCacheDirProvider ?? prepareShaderCacheDirectory,
        _textureSizeSetter = textureSizeSetter ?? _defaultTextureSizeSetter;
 
   final bool _supported;
   final SuperResolutionBridgeFactory _bridgeFactory;
   final ShaderFilePreparer _shaderPreparer;
+  final ShaderCacheDirProvider _shaderCacheDirProvider;
   final TextureSizeSetter _textureSizeSetter;
 
   /// 自动回退并清理完成后回调（参数为展示给用户的提示文案）。
@@ -593,7 +631,11 @@ class SuperResolutionRuntime {
       throw StateError('着色器目录不可用');
     }
 
+    final String cacheDir = await _resolveShaderCacheDir(mode, tier);
+    if (_disposed || gen != _generation) return false;
     await _removeVppFilter(bridge);
+    if (_disposed || gen != _generation) return false;
+    await _ensureShaderCache(bridge, cacheDir);
     if (_disposed || gen != _generation) return false;
 
     final ({bool known, ({int width, int height})? size}) resolvedSize =
@@ -712,6 +754,62 @@ class SuperResolutionRuntime {
       reapply();
     });
     _pendingApplySub = pending;
+  }
+
+  Future<String> _resolveShaderCacheDir(
+    SuperResolutionMode mode,
+    SuperResolutionTier tier,
+  ) async {
+    try {
+      final String base = (await _shaderCacheDirProvider()).trim();
+      if (base.isEmpty) return '';
+      final String dir = shaderCacheDirectoryFor(base, mode, tier);
+      if (dir.isEmpty) return '';
+      final Directory baseDir = Directory(
+        base.replaceAll('/', Platform.pathSeparator),
+      );
+      if (baseDir.existsSync()) {
+        Directory(
+          dir.replaceAll('/', Platform.pathSeparator),
+        ).createSync(recursive: true);
+      }
+      return dir;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 持久化预编译字节码目录：首次编译后 DXBC 落盘，后续新实例/重启直接命中
+  /// 缓存跳过 shaderc + spirv-cross + D3DCompile。属性未变化时不重复下发，
+  /// 避免触发 `gl_video` 额外的 `reinit_from_options`。
+  String _normalizeShaderCacheDir(String value) {
+    String normalized = value.trim().replaceAll('\\', '/');
+    while (normalized.length > 1 && normalized.endsWith('/')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    return normalized;
+  }
+
+  Future<void> _ensureShaderCache(
+    SuperResolutionMpvBridge bridge,
+    String cacheDir,
+  ) async {
+    try {
+      if (cacheDir.isEmpty) return;
+      final String currentDir = await bridge.getProperty(
+        'gpu-shader-cache-dir',
+      );
+      if (_normalizeShaderCacheDir(currentDir) !=
+          _normalizeShaderCacheDir(cacheDir)) {
+        await bridge.setProperty('gpu-shader-cache-dir', cacheDir);
+      }
+      final String enabled = await bridge.getProperty('gpu-shader-cache');
+      if (enabled != 'yes') {
+        await bridge.setProperty('gpu-shader-cache', 'yes');
+      }
+    } catch (_) {
+      // 缓存目录不可用时仅退回无磁盘缓存编译，不影响超分功能本身。
+    }
   }
 
   Future<void> _removeVppFilter(SuperResolutionMpvBridge bridge) async {
