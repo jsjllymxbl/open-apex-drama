@@ -1591,6 +1591,115 @@ void main() {
       await player.dispose();
     });
 
+    test('onStreamChanged 清理期间切换模式：旧切流不覆盖新选择', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+        warm: true,
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.setMediaContext(media: 'https://example.com/v.mp4');
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.anime4k,
+        tier: SuperResolutionTier.performance,
+        expectPlaying: true,
+      );
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('Anime4K'),
+      );
+
+      final Completer<void> cleanupGate = Completer<void>();
+      bool gated = false;
+      bridge.onCommand = (List<String> args) async {
+        if (!gated &&
+            args[1] == 'change-list' &&
+            args[2] == 'glsl-shaders' &&
+            args[3] == 'clr') {
+          gated = true;
+          await cleanupGate.future;
+        }
+      };
+      final Future<void> streamChanged = runtime.onStreamChanged(
+        player,
+        expectPlaying: true,
+      );
+      await _waitFor(() => gated);
+      final Future<bool> nextApply = runtime.apply(
+        player: player,
+        mode: SuperResolutionMode.fsrcnn,
+        tier: SuperResolutionTier.performance,
+      );
+      cleanupGate.complete();
+      await streamChanged;
+      await nextApply;
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('FSRCNNX'),
+      );
+      expect(bridge.props['glsl-shaders'], contains('FSRCNNX'));
+      expect(bridge.props['glsl-shaders'], isNot(contains('Anime4K')));
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('apply 失败清理期间切换模式：旧失败不触发回退也不重置新选择', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+        warm: true,
+        fallbacks: fallbacks,
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.setMediaContext(media: 'https://example.com/v.mp4');
+
+      bridge.failOnShaderSet = true;
+      final Completer<void> cleanupGate = Completer<void>();
+      bool gated = false;
+      bridge.onCommand = (List<String> args) async {
+        if (!gated &&
+            args[1] == 'change-list' &&
+            args[2] == 'glsl-shaders' &&
+            args[3] == 'clr') {
+          gated = true;
+          await cleanupGate.future;
+        }
+      };
+      final Future<bool> failedApply = runtime.apply(
+        player: player,
+        mode: SuperResolutionMode.anime4k,
+        tier: SuperResolutionTier.performance,
+      );
+      await _waitFor(() => gated);
+      bridge.failOnShaderSet = false;
+      final Future<bool> nextApply = runtime.apply(
+        player: player,
+        mode: SuperResolutionMode.fsrcnn,
+        tier: SuperResolutionTier.performance,
+      );
+      cleanupGate.complete();
+      expect(await failedApply, isFalse);
+      expect(await nextApply, isTrue);
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('FSRCNNX'),
+      );
+      expect(fallbacks, isEmpty);
+      expect(bridge.props['glsl-shaders'], contains('FSRCNNX'));
+      runtime.dispose();
+      await player.dispose();
+    });
+
     test('快着色器与硬件 VPP 直接下发，不走后台编译', () async {
       final _FakeMpvBridge bridge = _FakeMpvBridge();
       final _FakePrecompileBackend backend = _FakePrecompileBackend();

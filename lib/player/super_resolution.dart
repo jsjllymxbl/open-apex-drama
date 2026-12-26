@@ -985,10 +985,9 @@ class SuperResolutionRuntime {
       _releaseBackgroundCompilePause();
       return;
     }
-    final SuperResolutionMode mode = _requestedMode;
     final SuperResolutionTier tier = _requestedTier;
     final bool expect = expectPlaying ?? player.state.playing;
-    _generation++;
+    final int gen = ++_generation;
     unawaited(_pendingApplySub?.cancel());
     _pendingApplySub = null;
     _invalidateBackgroundCompile();
@@ -1002,16 +1001,18 @@ class SuperResolutionRuntime {
       await _cleanMpv(bridge, _videoController);
       return true;
     });
-    if (_disposed || !identical(_player, player)) return;
-    if (mode == SuperResolutionMode.off) {
+    if (_disposed || !identical(_player, player) || gen != _generation) return;
+    final SuperResolutionMode currentMode = _requestedMode;
+    final SuperResolutionTier currentTier = _requestedTier;
+    if (currentMode == SuperResolutionMode.off) {
       _logFallbackSuppressed = false;
       return;
     }
     await apply(
       player: player,
       videoController: _videoController,
-      mode: mode,
-      tier: tier,
+      mode: currentMode,
+      tier: currentTier,
       expectPlaying: expect,
       allowAutoPause: allowAutoPause,
     );
@@ -1067,15 +1068,15 @@ class SuperResolutionRuntime {
           mode != SuperResolutionMode.off) {
         // 已处于串行队列内，直接清理，避免再次入队造成自等死锁。
         await _cleanMpv(bridge, targetController);
+        if (_disposed || gen != _generation) return false;
         _appliedMode = SuperResolutionMode.off;
         _appliedTier = tier;
         _requestedMode = SuperResolutionMode.off;
         _logFallbackSuppressed = false;
         _backgroundCompileCanceled = false;
         await _resumeBackgroundCompilePause();
-        if (!_disposed) {
-          onFallback?.call('超分辨率开启失败，已回退普通播放');
-        }
+        if (_disposed || gen != _generation) return false;
+        onFallback?.call('超分辨率开启失败，已回退普通播放');
         return false;
       }
       return ok;
@@ -1471,8 +1472,9 @@ class SuperResolutionRuntime {
     });
     if (!ok && !_disposed && gen == _generation) {
       await _enqueueTask(() async {
-        if (_disposed) return false;
+        if (_disposed || gen != _generation) return false;
         await _cleanMpv(bridge, _videoController);
+        if (_disposed || gen != _generation) return false;
         _appliedMode = SuperResolutionMode.off;
         _appliedTier = tier;
         _requestedMode = SuperResolutionMode.off;
