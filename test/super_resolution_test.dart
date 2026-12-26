@@ -135,6 +135,7 @@ SuperResolutionRuntime _makeRuntime({
   bool warm = false,
   ShaderCacheWarmChecker? warmChecker,
   ShaderCacheWarmMarker? warmMarker,
+  ShaderCacheWarmMarkerRemover? warmMarkerRemover,
   List<String>? states,
   List<String>? fallbacks,
   List<(String, SuperResolutionMode, SuperResolutionTier)>? compileFailures,
@@ -173,6 +174,18 @@ SuperResolutionRuntime _makeRuntime({
           int? height,
           String? hwdec,
           Set<String>? previousCacheFiles,
+        }) async {},
+    shaderCacheWarmMarkerRemover:
+        warmMarkerRemover ??
+        (
+          String cacheDir,
+          SuperResolutionMode mode,
+          SuperResolutionTier tier,
+          List<String> names,
+          String dir, {
+          int? width,
+          int? height,
+          String? hwdec,
         }) async {},
     textureSizeSetter: (_, int? w, int? h) async => sizes?.add((w, h)),
     precompileBackend: backend,
@@ -770,6 +783,7 @@ void main() {
       final List<(int?, int?)> sizes = <(int?, int?)>[];
       final List<String> markerCalls = <String>[];
       Set<String>? markerPrevious;
+      bool markerSawApplied = false;
       final SuperResolutionRuntime runtime = _makeRuntime(
         bridge: bridge,
         backend: backend,
@@ -788,6 +802,8 @@ void main() {
               Set<String>? previousCacheFiles,
             }) async {
               markerPrevious = previousCacheFiles;
+              markerSawApplied =
+                  (bridge.props['glsl-shaders'] ?? '').contains('ArtCNN_C4F16');
               markerCalls.add(
                 '$cacheDir|${mode.storageValue}|${tier.storageValue}|$width|$height|$hwdec',
               );
@@ -833,10 +849,126 @@ void main() {
       expect(sizes.last, (2560, 1440));
       expect(player.state.playing, isTrue, reason: '编译成功后自动恢复播放');
       expect(states.last, 'null');
+      await _waitFor(() => markerCalls.length == 1);
+      expect(markerSawApplied, isTrue, reason: 'marker 只能在 GLSL 管线应用成功后写入');
       expect(markerCalls, <String>[
         'C:/cache/art_cnn/performance|art_cnn|performance|2560|1440|auto',
       ]);
       expect(markerPrevious, isNotNull);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('后台编译成功但应用失败：不写 marker 并删除对应 marker', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge()..failOnShaderSet = true;
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final List<String> markerCalls = <String>[];
+      final List<String> removerCalls = <String>[];
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+        fallbacks: fallbacks,
+        warmMarker:
+            (
+              String cacheDir,
+              SuperResolutionMode mode,
+              SuperResolutionTier tier,
+              List<String> names,
+              String dir, {
+              int? width,
+              int? height,
+              String? hwdec,
+              Set<String>? previousCacheFiles,
+            }) async {
+              markerCalls.add('write');
+            },
+        warmMarkerRemover:
+            (
+              String cacheDir,
+              SuperResolutionMode mode,
+              SuperResolutionTier tier,
+              List<String> names,
+              String dir, {
+              int? width,
+              int? height,
+              String? hwdec,
+            }) async {
+              removerCalls.add('remove');
+            },
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.setMediaContext(media: 'https://example.com/v.mp4');
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.artCnn,
+        tier: SuperResolutionTier.performance,
+        expectPlaying: true,
+      );
+      await _waitFor(() => backend.requests.length == 1);
+      backend.complete(0);
+      await _waitFor(() => fallbacks.length == 1);
+      expect(markerCalls, isEmpty, reason: '应用失败不能留下 warm marker');
+      expect(removerCalls, isNotEmpty);
+      expect(fallbacks.single, contains('普通播放'));
+      expect(bridge.props['glsl-shaders'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('运行期 shader 错误回退删除对应 marker', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final List<String> removerCalls = <String>[];
+      final List<String> fallbacks = <String>[];
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+        warm: true,
+        fallbacks: fallbacks,
+        warmMarkerRemover:
+            (
+              String cacheDir,
+              SuperResolutionMode mode,
+              SuperResolutionTier tier,
+              List<String> names,
+              String dir, {
+              int? width,
+              int? height,
+              String? hwdec,
+            }) async {
+              removerCalls.add(
+                '$cacheDir|${mode.storageValue}|${tier.storageValue}|$width|$height|$hwdec',
+              );
+            },
+      );
+      final _LogFakePlatformPlayer platform = _LogFakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.setMediaContext(media: 'https://example.com/v.mp4');
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.artCnn,
+        tier: SuperResolutionTier.performance,
+        expectPlaying: true,
+      );
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('ArtCNN_C4F16'),
+      );
+      platform.emitLog('error', '[shader] shaderc compile failed');
+      await _waitFor(() => fallbacks.length == 1);
+      await _waitFor(() => removerCalls.isNotEmpty);
+      expect(
+        removerCalls,
+        contains('C:/cache/art_cnn/performance|art_cnn|performance|2560|1440|auto'),
+      );
+      expect(bridge.props['glsl-shaders'], isEmpty);
       runtime.dispose();
       await player.dispose();
     });
@@ -2086,6 +2218,30 @@ void main() {
       expect(
         await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
         isTrue,
+      );
+    });
+
+    test('默认 remover 删除对应 ready 后判定为冷缓存', () async {
+      await writeCacheFile('shader.cache');
+      await writeMarker(width: 2560, height: 1440, hwdec: 'auto');
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isTrue,
+      );
+      await defaultShaderCacheWarmMarkerRemover(
+        cachePath(),
+        SuperResolutionMode.artCnn,
+        SuperResolutionTier.performance,
+        <String>['ArtCNN_C4F16.glsl'],
+        shaderDir.path,
+        width: 2560,
+        height: 1440,
+        hwdec: 'auto',
+      );
+      expect(readyFiles(), isEmpty);
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isFalse,
       );
     });
 

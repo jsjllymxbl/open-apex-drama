@@ -342,6 +342,18 @@ typedef ShaderCacheWarmMarker = Future<void> Function(
   Set<String>? previousCacheFiles,
 });
 
+/// 应用失败/运行期回退时删除对应缓存标记，避免下次误判 warm。
+typedef ShaderCacheWarmMarkerRemover = Future<void> Function(
+  String cacheDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  List<String> names,
+  String shaderDirectory, {
+  int? width,
+  int? height,
+  String? hwdec,
+});
+
 const String _mpvShaderCacheHeader = 'mpv shader cache v1\n';
 
 Future<String?> _shaderSetFingerprint(
@@ -561,6 +573,38 @@ Future<void> defaultShaderCacheWarmMarker(
   }
 }
 
+Future<void> defaultShaderCacheWarmMarkerRemover(
+  String cacheDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  List<String> names,
+  String shaderDirectory, {
+  int? width,
+  int? height,
+  String? hwdec,
+}) async {
+  try {
+    if (cacheDir.trim().isEmpty) return;
+    final String? fingerprint = await _shaderSetFingerprint(
+      names,
+      shaderDirectory,
+    );
+    if (fingerprint == null) return;
+    final File marker = _warmMarkerFile(
+      cacheDir: cacheDir,
+      mode: mode,
+      tier: tier,
+      fingerprint: fingerprint,
+      width: width,
+      height: height,
+      hwdec: hwdec,
+    );
+    if (await marker.exists()) await marker.delete();
+  } catch (_) {
+    // 删除失败只会让下次多走一次冷缓存，不影响本次回退。
+  }
+}
+
 abstract class SuperResolutionMpvBridge {
   Future<void> waitReady();
   Future<void> command(List<String> args);
@@ -629,6 +673,7 @@ class SuperResolutionRuntime {
     ShaderCacheDirProvider? shaderCacheDirProvider,
     ShaderCacheWarmChecker? shaderCacheWarmChecker,
     ShaderCacheWarmMarker? shaderCacheWarmMarker,
+    ShaderCacheWarmMarkerRemover? shaderCacheWarmMarkerRemover,
     TextureSizeSetter? textureSizeSetter,
     ShaderPrecompileBackend? precompileBackend,
     String hwdec = 'auto',
@@ -649,6 +694,8 @@ class SuperResolutionRuntime {
            shaderCacheWarmChecker ?? defaultShaderCacheWarmChecker,
        _shaderCacheWarmMarker =
            shaderCacheWarmMarker ?? defaultShaderCacheWarmMarker,
+       _shaderCacheWarmMarkerRemover =
+           shaderCacheWarmMarkerRemover ?? defaultShaderCacheWarmMarkerRemover,
        _textureSizeSetter = textureSizeSetter ?? _defaultTextureSizeSetter,
        _hwdecOption = hwdec,
        _libmpvPathOption = libmpvPath,
@@ -664,6 +711,7 @@ class SuperResolutionRuntime {
   final ShaderCacheDirProvider _shaderCacheDirProvider;
   final ShaderCacheWarmChecker _shaderCacheWarmChecker;
   final ShaderCacheWarmMarker _shaderCacheWarmMarker;
+  final ShaderCacheWarmMarkerRemover _shaderCacheWarmMarkerRemover;
   final TextureSizeSetter _textureSizeSetter;
   final String _hwdecOption;
   final String _libmpvPathOption;
@@ -716,6 +764,7 @@ class SuperResolutionRuntime {
   Map<String, String> _headers = const <String, String>{};
   Map<String, String> _extraOptions = const <String, String>{};
   _PendingBackgroundCompile? _pendingBackgroundCompile;
+  _GlslMarkerContext? _appliedGlslMarkerContext;
 
   bool _shouldBackgroundCompile(SuperResolutionMode mode) =>
       _backgroundCompileModes.contains(mode);
@@ -919,6 +968,7 @@ class SuperResolutionRuntime {
     _appliedMode = SuperResolutionMode.off;
     _appliedTier = tier;
     _textureOverridden = false;
+    _appliedGlslMarkerContext = null;
     final bool expect = expectPlaying ?? player.state.playing;
     if (_bridgeFactory(player) == null) return;
 
@@ -996,6 +1046,7 @@ class SuperResolutionRuntime {
     _backgroundCompileCanceled = false;
     _appliedMode = SuperResolutionMode.off;
     _appliedTier = tier;
+    _appliedGlslMarkerContext = null;
     await _enqueueTask(() async {
       if (_disposed) return false;
       await _cleanMpv(bridge, _videoController);
@@ -1246,16 +1297,45 @@ class SuperResolutionRuntime {
     if (_disposed || gen != _generation) return false;
     await _ensureShaderCache(bridge, cacheDir);
     if (_disposed || gen != _generation) return false;
-    return _applyGlslPipeline(
-      bridge: bridge,
-      controller: controller,
-      mode: mode,
-      tier: tier,
-      names: names,
-      directory: directory,
-      gen: gen,
-      resolveSize: () async => targetSize,
-    );
+    try {
+      final bool applied = await _applyGlslPipeline(
+        bridge: bridge,
+        controller: controller,
+        mode: mode,
+        tier: tier,
+        names: names,
+        directory: directory,
+        gen: gen,
+        resolveSize: () async => targetSize,
+        cacheDir: cacheDir,
+        markerSize: targetSize,
+      );
+      if (!applied && !_disposed && gen == _generation) {
+        await _removeWarmMarker(
+          cacheDir: cacheDir,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          width: targetSize?.width,
+          height: targetSize?.height,
+        );
+      }
+      return applied;
+    } catch (_) {
+      if (!_disposed && gen == _generation) {
+        await _removeWarmMarker(
+          cacheDir: cacheDir,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          width: targetSize?.width,
+          height: targetSize?.height,
+        );
+      }
+      rethrow;
+    }
   }
 
   Future<bool> _applyGlslPipeline({
@@ -1267,10 +1347,24 @@ class SuperResolutionRuntime {
     required String directory,
     required int gen,
     required Future<({int width, int height})?> Function() resolveSize,
+    String cacheDir = '',
+    ({int width, int height})? markerSize,
   }) async {
     // 先标记生效中并放开日志回退，首帧编译失败的首条 error 日志才能触发回退。
     _appliedMode = mode;
     _appliedTier = tier;
+    _appliedGlslMarkerContext = cacheDir.isNotEmpty && markerSize != null
+        ? _GlslMarkerContext(
+            cacheDir: cacheDir,
+            mode: mode,
+            tier: tier,
+            names: List<String>.unmodifiable(names),
+            directory: directory,
+            width: markerSize.width,
+            height: markerSize.height,
+            hwdec: _hwdecOption,
+          )
+        : null;
     _logFallbackSuppressed = false;
     if (_disposed || gen != _generation) return false;
     // 单次原子替换列表，不先 clr 再 set，避免多触发一次渲染器重建与空着色器帧。
@@ -1283,7 +1377,7 @@ class SuperResolutionRuntime {
     ]);
     if (_disposed || gen != _generation) return false;
     final String loaded = await bridge.getProperty('glsl-shaders');
-    if (!loaded.contains(names.first)) {
+    if (!names.every(loaded.contains)) {
       throw StateError('着色器列表未生效');
     }
     final ({int width, int height})? size = await resolveSize();
@@ -1382,6 +1476,17 @@ class SuperResolutionRuntime {
     _backgroundCompileInFlight = false;
     _setBackgroundCompiling(null);
     if (!result.success || !result.cacheWarmed) {
+      unawaited(
+        _removeWarmMarker(
+          cacheDir: cacheDir,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          width: targetSize.width,
+          height: targetSize.height,
+        ),
+      );
       _logFallbackSuppressed = false;
       final SuperResolutionMode fallbackMode = _appliedMode;
       final SuperResolutionTier fallbackTier = _appliedTier;
@@ -1433,19 +1538,6 @@ class SuperResolutionRuntime {
       await _resumeBackgroundCompilePause();
       return;
     }
-    if (cacheDir.isNotEmpty) {
-      await _shaderCacheWarmMarker(
-        cacheDir,
-        mode,
-        tier,
-        names,
-        directory,
-        width: targetSize.width,
-        height: targetSize.height,
-        hwdec: _hwdecOption,
-        previousCacheFiles: previousCacheFiles,
-      );
-    }
     if (_disposed || gen != _generation) return;
     final bool ok = await _enqueueTask(() async {
       if (_disposed || gen != _generation) return false;
@@ -1455,30 +1547,82 @@ class SuperResolutionRuntime {
       if (_disposed || gen != _generation) return false;
       await _removeVppFilter(bridge);
       if (_disposed || gen != _generation) return false;
-      return _applyGlslPipeline(
-        bridge: bridge,
-        controller: _videoController,
-        mode: mode,
-        tier: tier,
-        names: names,
-        directory: directory,
-        gen: gen,
-        resolveSize: () async {
-          final ({bool known, ({int width, int height})? size}) currentSize =
-              await _resolveGlslTextureSize(player, bridge);
-          return currentSize.known ? currentSize.size : targetSize;
-        },
-      );
+      try {
+        final bool applied = await _applyGlslPipeline(
+          bridge: bridge,
+          controller: _videoController,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          gen: gen,
+          resolveSize: () async {
+            final ({bool known, ({int width, int height})? size}) currentSize =
+                await _resolveGlslTextureSize(player, bridge);
+            return currentSize.known ? currentSize.size : targetSize;
+          },
+          cacheDir: cacheDir,
+          markerSize: targetSize,
+        );
+        if (!applied || _disposed || gen != _generation) {
+          if (_disposed || gen == _generation) {
+            await _removeWarmMarker(
+              cacheDir: cacheDir,
+              mode: mode,
+              tier: tier,
+              names: names,
+              directory: directory,
+              width: targetSize.width,
+              height: targetSize.height,
+            );
+          }
+          return false;
+        }
+        await _writeWarmMarker(
+          cacheDir: cacheDir,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          width: targetSize.width,
+          height: targetSize.height,
+          previousCacheFiles: previousCacheFiles,
+        );
+        return true;
+      } catch (_) {
+        if (_disposed || gen == _generation) {
+          await _removeWarmMarker(
+            cacheDir: cacheDir,
+            mode: mode,
+            tier: tier,
+            names: names,
+            directory: directory,
+            width: targetSize.width,
+            height: targetSize.height,
+          );
+        }
+        rethrow;
+      }
     });
     if (!ok && !_disposed && gen == _generation) {
       await _enqueueTask(() async {
         if (_disposed || gen != _generation) return false;
+        await _removeWarmMarker(
+          cacheDir: cacheDir,
+          mode: mode,
+          tier: tier,
+          names: names,
+          directory: directory,
+          width: targetSize.width,
+          height: targetSize.height,
+        );
         await _cleanMpv(bridge, _videoController);
         if (_disposed || gen != _generation) return false;
         _appliedMode = SuperResolutionMode.off;
         _appliedTier = tier;
         _requestedMode = SuperResolutionMode.off;
         _logFallbackSuppressed = false;
+        _backgroundCompileCanceled = false;
         await _resumeBackgroundCompilePause();
         return true;
       });
@@ -1600,6 +1744,62 @@ class SuperResolutionRuntime {
     }
   }
 
+  Future<void> _writeWarmMarker({
+    required String cacheDir,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+    required List<String> names,
+    required String directory,
+    required int? width,
+    required int? height,
+    String? hwdec,
+    Set<String>? previousCacheFiles,
+  }) async {
+    if (cacheDir.isEmpty) return;
+    try {
+      await _shaderCacheWarmMarker(
+        cacheDir,
+        mode,
+        tier,
+        names,
+        directory,
+        width: width,
+        height: height,
+        hwdec: hwdec ?? _hwdecOption,
+        previousCacheFiles: previousCacheFiles,
+      );
+    } catch (_) {
+      // 标记写入失败只会让下次按冷缓存处理，不影响本次超分。
+    }
+  }
+
+  Future<void> _removeWarmMarker({
+    required String cacheDir,
+    required SuperResolutionMode mode,
+    required SuperResolutionTier tier,
+    required List<String> names,
+    required String directory,
+    required int? width,
+    required int? height,
+    String? hwdec,
+  }) async {
+    if (cacheDir.isEmpty) return;
+    try {
+      await _shaderCacheWarmMarkerRemover(
+        cacheDir,
+        mode,
+        tier,
+        names,
+        directory,
+        width: width,
+        height: height,
+        hwdec: hwdec ?? _hwdecOption,
+      );
+    } catch (_) {
+      // 删除失败只会让下次多走一次冷缓存，不影响本次回退。
+    }
+  }
+
   /// 持久化预编译字节码目录：首次编译后 DXBC 落盘，后续新实例/重启直接命中
   /// 缓存跳过 shaderc + spirv-cross + D3DCompile。属性未变化时不重复下发，
   /// 避免触发 `gl_video` 额外的 `reinit_from_options`。
@@ -1668,6 +1868,7 @@ class SuperResolutionRuntime {
         _lastTextureSize = null;
       }
     }
+    _appliedGlslMarkerContext = null;
   }
 
   void _onLog(Player player, PlayerLog event) {
@@ -1715,6 +1916,7 @@ class SuperResolutionRuntime {
     final SuperResolutionMpvBridge? bridge = player == null
         ? null
         : _bridgeFactory(player);
+    final _GlslMarkerContext? markerContext = _appliedGlslMarkerContext;
     // 同步置 off 作为防重入守卫，并作废正在执行的 apply。
     _appliedMode = SuperResolutionMode.off;
     _requestedMode = SuperResolutionMode.off;
@@ -1725,6 +1927,18 @@ class SuperResolutionRuntime {
     _pendingApplySub = null;
     _invalidateBackgroundCompile();
     _enqueueTask(() async {
+      if (markerContext != null) {
+        await _removeWarmMarker(
+          cacheDir: markerContext.cacheDir,
+          mode: markerContext.mode,
+          tier: markerContext.tier,
+          names: markerContext.names,
+          directory: markerContext.directory,
+          width: markerContext.width,
+          height: markerContext.height,
+          hwdec: markerContext.hwdec,
+        );
+      }
       if (_disposed) return false;
       if (bridge != null) await _cleanMpv(bridge, controller);
       await _resumeBackgroundCompilePause();
@@ -1747,6 +1961,7 @@ class SuperResolutionRuntime {
     _pendingBackgroundCompile = null;
     _backgroundCompileCanceled = false;
     _backgroundCompileInFlight = false;
+    _appliedGlslMarkerContext = null;
     _precompileController.dispose();
     unawaited(_logSub?.cancel());
     unawaited(_videoParamsSub?.cancel());
@@ -1786,4 +2001,26 @@ class _PendingBackgroundCompile {
   final bool expectPlaying;
   final bool allowAutoPause;
   final Set<String> previousCacheFiles;
+}
+
+class _GlslMarkerContext {
+  const _GlslMarkerContext({
+    required this.cacheDir,
+    required this.mode,
+    required this.tier,
+    required this.names,
+    required this.directory,
+    required this.width,
+    required this.height,
+    required this.hwdec,
+  });
+
+  final String cacheDir;
+  final SuperResolutionMode mode;
+  final SuperResolutionTier tier;
+  final List<String> names;
+  final String directory;
+  final int? width;
+  final int? height;
+  final String hwdec;
 }
