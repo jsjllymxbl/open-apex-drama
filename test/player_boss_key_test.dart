@@ -1,8 +1,13 @@
+import 'dart:async';
+
 import 'package:apexduanju/app_state/boss_key_prefs.dart';
+import 'package:apexduanju/app_state/playback_prefs.dart';
 import 'package:apexduanju/data/mock_data.dart';
 import 'package:apexduanju/data/repository/mock_repositories.dart';
 import 'package:apexduanju/models/drama.dart';
 import 'package:apexduanju/player/player_environment.dart';
+import 'package:apexduanju/player/shader_precompile.dart';
+import 'package:apexduanju/player/super_resolution.dart';
 import 'package:apexduanju/providers/data_providers.dart';
 import 'package:apexduanju/screens/player_screen.dart';
 import 'package:apexduanju/theme/app_theme.dart';
@@ -14,6 +19,108 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fake_platform_player.dart';
+
+class _BossFakeMpvBridge implements SuperResolutionMpvBridge {
+  final Map<String, String> props = <String, String>{
+    'vf': '',
+    'glsl-shaders': '',
+    'dwidth': '1280',
+    'dheight': '720',
+  };
+
+  @override
+  Future<void> waitReady() async {}
+
+  @override
+  Future<void> command(List<String> args) async {
+    if (args[1] == 'vf') {
+      props['vf'] = args[2] == 'remove' ? '' : args[3];
+    } else if (args[1] == 'change-list' && args[2] == 'glsl-shaders') {
+      props['glsl-shaders'] = args[3] == 'clr' ? '' : args[4];
+    }
+  }
+
+  @override
+  Future<String> getProperty(String property) async => props[property] ?? '';
+
+  @override
+  Future<void> setProperty(String property, String value) async {
+    props[property] = value;
+  }
+}
+
+class _BossFakeBackend implements ShaderPrecompileBackend {
+  final List<ShaderPrecompileRequest> requests = <ShaderPrecompileRequest>[];
+  final List<Completer<ShaderPrecompileResult>> _completers =
+      <Completer<ShaderPrecompileResult>>[];
+
+  @override
+  Future<ShaderPrecompileResult> compile(ShaderPrecompileRequest request) {
+    requests.add(request);
+    final Completer<ShaderPrecompileResult> completer =
+        Completer<ShaderPrecompileResult>();
+    _completers.add(completer);
+    return completer.future;
+  }
+
+  void complete(int index) {
+    final Completer<ShaderPrecompileResult> completer = _completers[index];
+    if (!completer.isCompleted) {
+      completer.complete(
+        const ShaderPrecompileResult(
+          success: true,
+          cacheWarmed: true,
+          elapsed: Duration.zero,
+        ),
+      );
+    }
+  }
+}
+
+SuperResolutionRuntimeFactory _bossRuntimeFactory(
+  _BossFakeMpvBridge bridge,
+  _BossFakeBackend backend,
+) =>
+    ({
+      void Function(String message)? onFallback,
+      void Function(String? shaderLabel)? onBackgroundCompileStateChanged,
+      void Function(
+        String message,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+      )?
+      onBackgroundCompileFailed,
+    }) => SuperResolutionRuntime(
+      bridgeFactory: (_) => bridge,
+      shaderPreparer: (_) async => r'C:\shaders',
+      shaderCacheDirProvider: () async => 'C:/cache',
+      shaderCacheWarmChecker: (
+        String cacheDir,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+        List<String> names,
+        String dir, {
+        int? width,
+        int? height,
+        String? hwdec,
+      }) async => false,
+      shaderCacheWarmMarker: (
+        String cacheDir,
+        SuperResolutionMode mode,
+        SuperResolutionTier tier,
+        List<String> names,
+        String dir, {
+        int? width,
+        int? height,
+        String? hwdec,
+        Set<String>? previousCacheFiles,
+      }) async {},
+      textureSizeSetter: (_, _, _) async {},
+      precompileBackend: backend,
+      onFallback: onFallback,
+      onBackgroundCompileStateChanged: onBackgroundCompileStateChanged,
+      onBackgroundCompileFailed: onBackgroundCompileFailed,
+    );
 
 /// 老板键（issue #159）：Ctrl+Alt+B 第一次按 → 自动暂停（偏好开时）；
 /// 第二次按 → 续播。窗口显隐走原生/window_manager 通道，widget 测试
@@ -74,7 +181,10 @@ void main() {
     }
   }
 
-  Future<void> pumpDesktopPlayer(WidgetTester tester) async {
+  Future<void> pumpDesktopPlayer(
+    WidgetTester tester, {
+    SuperResolutionRuntimeFactory? superResolutionRuntimeFactory,
+  }) async {
     tester.view.physicalSize = const Size(1280, 720);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -98,6 +208,7 @@ void main() {
                 return player;
               },
             ),
+            superResolutionRuntimeFactory: superResolutionRuntimeFactory,
           ),
         ),
       ),
@@ -194,6 +305,58 @@ void main() {
 
       expect(player.calls.sublist(before), isNot(contains('pause')));
       expect(player.state.playing, isTrue);
+    });
+  });
+
+  testWidgets('后台编译自动暂停时老板键隐藏：取消编译且隐藏期间不自动起播', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'playback.superResolutionMode.v1': 'art_cnn',
+    });
+    await runDesktop(tester, () async {
+      await loadPlaybackPrefs();
+      final _BossFakeMpvBridge bridge = _BossFakeMpvBridge();
+      final _BossFakeBackend backend = _BossFakeBackend();
+      await pumpDesktopPlayer(
+        tester,
+        superResolutionRuntimeFactory: _bossRuntimeFactory(bridge, backend),
+      );
+      final FakePlatformPlayer player = created.last;
+      player.emitVideoSize(1280, 720);
+      await tester.pump();
+      for (int i = 0; i < 40 && backend.requests.isEmpty; i++) {
+        await tester.pump();
+      }
+      expect(backend.requests, isNotEmpty);
+      expect(player.state.playing, isFalse, reason: '冷缓存先自动暂停');
+
+      await pressBossKey(tester);
+      expect(player.state.playing, isFalse);
+      backend.complete(0);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        player.state.playing,
+        isFalse,
+        reason: '老板键隐藏期间旧编译结果不能自动起播',
+      );
+      expect(bridge.props['glsl-shaders'], isEmpty);
+
+      await pressBossKey(tester);
+      expect(player.state.playing, isTrue, reason: '老板键恢复后按隐藏前状态续播');
+      for (int i = 0; i < 40 && backend.requests.length < 2; i++) {
+        await tester.pump();
+      }
+      expect(
+        backend.requests.length,
+        2,
+        reason: '老板键恢复后应重新启动被取消的冷缓存编译',
+      );
+      backend.complete(1);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(bridge.props['glsl-shaders'], contains('ArtCNN_C4F16'));
     });
   });
 }

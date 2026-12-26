@@ -2872,11 +2872,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               }
             }
           }
+        } else if (_superResolutionSupported) {
+          final CastController? cast = _cast;
+          final Player? player = _player;
+          if (cast == null && player != null) {
+            unawaited(_srRuntime.resumeAfterBackgroundCompileCancel(player));
+          }
         }
         return;
       }
+      final CastController? cast = _cast;
+      final Player? player = _player;
+      final bool pausedForCompile =
+          _superResolutionSupported &&
+          player != null &&
+          _srRuntime.isPausedForBackgroundCompile(player);
+      final bool wasPlaying =
+          (player?.state.playing ?? false) || pausedForCompile;
+      // 老板键优先级高于后台编译：先同步取消编译并释放自动暂停所有权，
+      // 不等待旧 isolate，避免隐藏/投屏期间编译完成自动起播。
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       if (bossAutoStopNotifier.value) {
-        final CastController? cast = _cast;
         if (cast != null) {
           _bossPausedByMe = true;
           unawaited(
@@ -2884,15 +2902,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               (Object error) => debugPrint('boss key cast pause error: $error'),
             ),
           );
-        } else if (_playing) {
-          _bossPausedByMe = true;
-          final Player? player = _player;
-          if (player != null) {
-            if (_superResolutionSupported) {
-              _srRuntime.relinquishBackgroundCompilePause(player);
-            }
+        } else {
+          _bossPausedByMe = wasPlaying;
+          if (wasPlaying && player != null && player.state.playing) {
             unawaited(player.pause());
           }
+        }
+      } else {
+        _bossPausedByMe = false;
+        // 老板键只隐藏不暂停：若刚才只是被后台编译自动暂停，取消编译后
+        // 恢复播放，保持“隐藏不改变播放状态”的语义。
+        if (_superResolutionSupported && player != null) {
+          await _srRuntime.resumeAfterBackgroundCompileCancel(
+            player,
+            reapply: false,
+            keepCanceled: true,
+          );
+        }
+        if (pausedForCompile) {
+          unawaited(player.play());
         }
       }
       await _setBossWindowVisible(false);
