@@ -238,6 +238,60 @@ void main() {
     }
   }
 
+  Future<void> pumpPlayerHost(
+    WidgetTester tester, {
+    required PlayerEnvironment environment,
+    required SuperResolutionRuntimeFactory superResolutionRuntimeFactory,
+  }) async {
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          catalogRepositoryProvider.overrideWithValue(MockCatalogRepository()),
+          playbackRepositoryProvider.overrideWithValue(
+            MockPlaybackRepository(),
+          ),
+          rankRepositoryProvider.overrideWithValue(MockRankRepository()),
+        ],
+        child: MaterialApp(
+          theme: AppTheme.light,
+          darkTheme: AppTheme.dark,
+          home: Builder(
+            builder: (BuildContext context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => PlayerScreen(
+                        drama: mockHero,
+                        environment: environment,
+                        superResolutionRuntimeFactory:
+                            superResolutionRuntimeFactory,
+                      ),
+                    ),
+                  ),
+                  child: const Text('play'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+  }
+
+  Future<void> openPlayerFromHost(WidgetTester tester) async {
+    await tester.tap(find.text('play'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    for (int i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+  }
+
   Future<void> waitForBackend(
     WidgetTester tester,
     _UiFakeBackend backend,
@@ -664,5 +718,233 @@ void main() {
       });
     });
 
+    testWidgets('自动连播：不进入自动暂停，后台编译完成后应用', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerUi(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        fake.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+        backend.complete(0);
+        for (
+          int i = 0;
+          i < 40 && (bridge.props['glsl-shaders'] ?? '').isEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(fake.state.playing, isTrue);
+        for (
+          int i = 0;
+          i < 40 &&
+              find
+                  .byKey(const Key('sr-background-compile-hint'))
+                  .evaluate()
+                  .isNotEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+
+        final int pauseCount = fake.calls
+            .where((String c) => c == 'pause')
+            .length;
+        fake.emitEpisodeEnd();
+        await tester.pump();
+        for (int i = 0; i < 60 && backend.requests.length < 2; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(backend.requests.length, 2, reason: '自动连播新流冷缓存启动后台编译');
+        expect(
+          fake.calls.where((String c) => c == 'pause').length,
+          pauseCount,
+          reason: '自动连播不进入自动暂停',
+        );
+        expect(fake.state.playing, isTrue);
+        await waitForHint(tester);
+        backend.complete(1);
+        for (
+          int i = 0;
+          i < 40 && (bridge.props['glsl-shaders'] ?? '').isEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(bridge.props['glsl-shaders'], contains('ArtCNN_C4F16'));
+        expect(fake.state.playing, isTrue);
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    });
+
+    testWidgets('手动继续播放后片尾自动切集：旧后台编译未完成也立即作废', (
+      WidgetTester tester,
+    ) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerUi(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        fake.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+        expect(fake.state.playing, isFalse, reason: '冷缓存先自动暂停');
+
+        await tester.tap(find.byTooltip('播放'));
+        await tester.pump();
+        expect(fake.state.playing, isTrue, reason: '用户手动继续播放');
+        expect(backend.requests.length, 1);
+
+        fake.emitEpisodeEnd();
+        await tester.pump();
+        for (int i = 0; i < 60 && backend.requests.length < 2; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(backend.requests.length, 2, reason: '新集应启动自己的后台编译');
+        expect(fake.state.playing, isTrue);
+
+        backend.complete(0);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          bridge.props['glsl-shaders'],
+          isEmpty,
+          reason: '旧集未完成的编译结果不能落到新集',
+        );
+
+        backend.complete(1);
+        for (
+          int i = 0;
+          i < 40 && (bridge.props['glsl-shaders'] ?? '').isEmpty;
+          i++
+        ) {
+          await tester.pump();
+        }
+        expect(bridge.props['glsl-shaders'], contains('ArtCNN_C4F16'));
+        expect(fake.state.playing, isTrue);
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    });
+
+    testWidgets('编译中退页再进入同一集：按全新播放器处理，不接管旧现场', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final List<FakePlatformPlayer> fakes = <FakePlatformPlayer>[];
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerHost(
+          tester,
+          environment: PlayerEnvironment(
+            platformPlayerFactory: () {
+              final FakePlatformPlayer fake = FakePlatformPlayer();
+              fakes.add(fake);
+              return fake;
+            },
+          ),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        await openPlayerFromHost(tester);
+        expect(fakes, hasLength(1));
+        fakes.first.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(fakes.first.disposed, isTrue);
+        backend.complete(0);
+        await tester.pump();
+
+        await tester.tap(find.text('play'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(fakes.length, greaterThanOrEqualTo(2));
+        expect(fakes[1].disposed, isFalse);
+        fakes[1].emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        expect(backend.requests.length, 2, reason: '新播放器重新启动后台编译');
+        backend.complete(1);
+        for (int i = 0; i < 20; i++) {
+          await tester.pump();
+        }
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    });
+
+    testWidgets('编译中退页：不等待编译，直接销毁播放器，结果丢弃', (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'playback.superResolutionMode.v1': 'art_cnn',
+      });
+      await runPlatform(TargetPlatform.windows, () async {
+        await loadPlaybackPrefs();
+        final FakePlatformPlayer fake = FakePlatformPlayer();
+        final _UiFakeMpvBridge bridge = _UiFakeMpvBridge();
+        final _UiFakeBackend backend = _UiFakeBackend();
+        await pumpPlayerHost(
+          tester,
+          environment: PlayerEnvironment(platformPlayerFactory: () => fake),
+          superResolutionRuntimeFactory: _fakeRuntimeFactory(bridge, backend),
+        );
+        await openPlayerFromHost(tester);
+        fake.emitVideoSize(1280, 720);
+        await tester.pump();
+        await waitForBackend(tester, backend);
+        await waitForHint(tester);
+        final int commandsBefore = bridge.commands.length;
+
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(fake.disposed, isTrue, reason: '退页不等待后台编译');
+        expect(find.text('play'), findsOneWidget);
+
+        backend.complete(0);
+        for (int i = 0; i < 20; i++) {
+          await tester.pump();
+        }
+        expect(bridge.commands.length, commandsBefore);
+        for (int i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        expect(tester.takeException(), isNull);
+      });
+    });
   });
 }

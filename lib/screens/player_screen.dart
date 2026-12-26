@@ -246,6 +246,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<PlayerLog>? _logSub;
 
   /// 复用预取地址开流时的一次性错误监听：地址过期时丢弃缓存重试一次。
   StreamSubscription<String>? _cachedOpenErrorSub;
@@ -1377,7 +1378,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// 首次进入与「切清晰度销毁重建」共用：mediacodec_embed 下在旧
   /// Player 上直接 open 新流，Surface 复用可能导致 MediaCodec 初始化
   /// 失败黑屏，因此切档走 dispose → 重建 → 重新 open 的完整链路。
-  void _buildPlayer() {
+  void _buildPlayer({bool expectPlaying = true}) {
     // 重建前先把上一路释放掉：之前直接覆盖 _player / _controller / _probe，
     // 旧的 mpv 实例没人回收，切集几轮之后就是明显的卡顿和内存上涨。
     final Player? previous = _player;
@@ -1400,7 +1401,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _attachSuperResolution(
       player,
       bundle.controller,
-      expectPlaying: true,
+      expectPlaying: expectPlaying,
       allowAutoPause: !_autoAdvanceTransition,
     );
     if (previous != null && !identical(previous, player)) {
@@ -1454,7 +1455,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 音轨/解码诊断：mpv 的报错只在日志里，静默失败时表现为「有画面没声音」。
   void _listenPlayerLog(Player player) {
-    player.stream.log.listen((PlayerLog event) {
+    unawaited(_logSub?.cancel());
+    _logSub = player.stream.log.listen((PlayerLog event) {
       if (event.level.contains('error')) {
         debugPrint('[player-audio][${event.level}] ${event.text}');
         _maybeFallbackDecode(event.text);
@@ -1500,6 +1502,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _completedSub?.cancel();
       _completedSub = null;
       _releaseProbe();
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       try {
         await player.dispose();
       } catch (_) {
@@ -1511,7 +1516,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (mounted) {
         setState(() {});
       }
-      _buildPlayer();
+      _buildPlayer(expectPlaying: wasPlaying);
       _decodeFallbackInFlight = false;
       await _boot(
         stream: stream,
@@ -1623,6 +1628,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _completedSub?.cancel();
     _positionSub?.cancel();
     _playingSub?.cancel();
+    _logSub?.cancel();
+    _logSub = null;
     _cachedOpenErrorSub?.cancel();
     _videoParamsSub?.cancel();
     _danmakuPlaying.dispose();
@@ -1833,6 +1840,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final Player? player = _player;
     if (player == null) {
       return;
+    }
+    final bool reusingPlayer = _openedEpisode != null;
+    if (_superResolutionSupported && reusingPlayer) {
+      // 开新流前先作废旧流的后台编译，避免旧结果在 open/seek 窗口内落到新流。
+      _srRuntime.cancelBackgroundCompile();
     }
     if (_cast != null) {
       unawaited(_stopCast(resumeLocal: false));
@@ -2100,6 +2112,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       // seek / 倍速设置等待期间可能已经切集，旧请求不能再改变新流的播停态。
       if (superseded()) return;
+      if (!playWhenReady) {
+        await player.pause();
+        if (superseded()) return;
+      }
+      if (_superResolutionSupported && reusingPlayer) {
+        await _srRuntime.onStreamChanged(
+          player,
+          expectPlaying: playWhenReady,
+          allowAutoPause: !_autoAdvanceTransition,
+        );
+        if (superseded()) return;
+      }
       // 位置就位之后才决定播还是停，避免"先播一瞬再跳"。
       if (playWhenReady) {
         if (_superResolutionSupported) {
@@ -2107,8 +2131,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         } else {
           await player.play();
         }
-      } else {
-        await player.pause();
       }
       if (superseded()) return;
       _currentStream = chosen;
@@ -2287,6 +2309,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _completedSub?.cancel();
       _completedSub = null;
       _releaseProbe();
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       try {
         await player.dispose();
       } catch (_) {
@@ -2298,7 +2323,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         setState(() {});
       }
       try {
-        _buildPlayer();
+        _buildPlayer(expectPlaying: wasPlaying);
       } catch (_) {
         widget.environment.diagnosticSink?.record(
           'player_open_failure',
@@ -2419,10 +2444,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 流自然播完：定时选了「播完本集」就退出，否则按自动播放决定是否切下一集。
   void _onStreamCompleted() {
-    switch (episodeEndAction(
+    final EpisodeEndAction action = episodeEndAction(
       autoPlay: _autoPlay,
       sleepTimerStopsAtEpisodeEnd: _sleepTimer.stopsAtEpisodeEnd,
-    )) {
+    );
+    if (action == EpisodeEndAction.advance && _superResolutionSupported) {
+      // 用户手动继续播放后后台编译可能仍未结束：片尾切集前立即作废旧编译，
+      // 避免旧结果在连播过渡/换季查询/滑动动画期间落到旧流或触发过期失败回调。
+      _srRuntime.cancelBackgroundCompile();
+    }
+    switch (action) {
       case EpisodeEndAction.closeForSleepTimer:
         _closeForSleepTimer();
       case EpisodeEndAction.advance:
@@ -4314,11 +4345,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _observeProgress(nextPlayer);
     unawaited(_persistProgress(force: true));
     _listenPlayerLog(nextPlayer);
+    if (_superResolutionSupported) {
+      // 先取消旧播放器可能挂着的后台编译，避免 setMediaContext 用新流地址
+      // 启动一次旧播放器的无用编译；随后 attachPlayer 会按新播放器重新应用。
+      _srRuntime.cancelBackgroundCompile();
+      final String promotedMedia = stream?.url ?? '';
+      final bool promotedLocal = promotedMedia.startsWith('file:');
+      _srRuntime.setMediaContext(
+        media: promotedMedia,
+        extraOptions: <String, String>{
+          if (!promotedLocal && promotedMedia.isNotEmpty)
+            'user-agent': kCdnUserAgent,
+          if (bundle?.hasKey == true)
+            'demuxer-lavf-o': 'decryption_key=${bundle!.contentKeyHex}',
+        },
+      );
+    }
+    _attachSuperResolution(
+      nextPlayer,
+      nextController,
+      expectPlaying: true,
+      allowAutoPause: false,
+    );
     nextPlayer.setVolume(_muted ? 0 : _volume * 100);
     nextPlayer.setRate(_rate);
     // Windows 在第零帧暂停开流，交接时 seek 会打断已经准备好的解码管线。
     if (!_isWindowsPlatform) unawaited(nextPlayer.seek(Duration.zero));
-    nextPlayer.play();
+    if (_superResolutionSupported) {
+      unawaited(_srRuntime.playUnlessBackgroundCompilePaused(nextPlayer));
+    } else {
+      nextPlayer.play();
+    }
     // 安卓兜底：提升后截一帧验真出帧，全黑就回退 embed 重开（#149）。
     // 真机验证为零黑帧时这条只多截一次图；纹理路在某些机型/驱动上出不来
     // 画面时靠它收场，而不是让用户整集看黑屏。
@@ -4483,6 +4540,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _completedSub?.cancel();
       _completedSub = null;
       _releaseProbe();
+      if (_superResolutionSupported) {
+        _srRuntime.cancelBackgroundCompile();
+      }
       try {
         await blackPlayer.dispose();
       } catch (_) {
@@ -4495,7 +4555,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (mounted) {
         setState(() {});
       }
-      _buildPlayer();
+      _buildPlayer(expectPlaying: wasPlaying);
       await _boot(stream: stream, resumeFrom: resume, playWhenReady: wasPlaying);
     } catch (_) {
       // 与软件重建相同的错误态兜底：重建失败时明确报错，不留无提示黑屏。

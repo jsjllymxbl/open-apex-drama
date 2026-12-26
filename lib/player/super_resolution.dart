@@ -972,6 +972,51 @@ class SuperResolutionRuntime {
     _pendingApplySub = pending;
   }
 
+  /// 同一播放器换集/换流/恢复时重新接管超分管线：清理旧着色器与纹理 override，
+  /// 按当前模式/档位重新下发；旧流的后台编译结果立即作废，不等待旧 isolate。
+  Future<void> onStreamChanged(
+    Player player, {
+    bool? expectPlaying,
+    bool allowAutoPause = true,
+  }) async {
+    if (_disposed || !_supported || !identical(_player, player)) return;
+    final SuperResolutionMpvBridge? bridge = _bridgeFactory(player);
+    if (bridge == null) {
+      _releaseBackgroundCompilePause();
+      return;
+    }
+    final SuperResolutionMode mode = _requestedMode;
+    final SuperResolutionTier tier = _requestedTier;
+    final bool expect = expectPlaying ?? player.state.playing;
+    _generation++;
+    unawaited(_pendingApplySub?.cancel());
+    _pendingApplySub = null;
+    _invalidateBackgroundCompile();
+    _releaseBackgroundCompilePause();
+    _logFallbackSuppressed = true;
+    _backgroundCompileCanceled = false;
+    _appliedMode = SuperResolutionMode.off;
+    _appliedTier = tier;
+    await _enqueueTask(() async {
+      if (_disposed) return false;
+      await _cleanMpv(bridge, _videoController);
+      return true;
+    });
+    if (_disposed || !identical(_player, player)) return;
+    if (mode == SuperResolutionMode.off) {
+      _logFallbackSuppressed = false;
+      return;
+    }
+    await apply(
+      player: player,
+      videoController: _videoController,
+      mode: mode,
+      tier: tier,
+      expectPlaying: expect,
+      allowAutoPause: allowAutoPause,
+    );
+  }
+
   /// 下发模式与档位。被更新选择取代、平台/播放器不支持时返回 false 且不触发
   /// [onFallback]；真实下发失败会先清理回普通播放再触发 [onFallback]。
   Future<bool> apply({
@@ -1430,6 +1475,7 @@ class SuperResolutionRuntime {
         await _cleanMpv(bridge, _videoController);
         _appliedMode = SuperResolutionMode.off;
         _appliedTier = tier;
+        _requestedMode = SuperResolutionMode.off;
         _logFallbackSuppressed = false;
         await _resumeBackgroundCompilePause();
         return true;

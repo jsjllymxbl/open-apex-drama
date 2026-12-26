@@ -957,6 +957,46 @@ void main() {
       await player.dispose();
     });
 
+    test('后台编译失败后切流不会重放已回退的 ArtCNN', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final List<(String, SuperResolutionMode, SuperResolutionTier)>
+      compileFailures = <(String, SuperResolutionMode, SuperResolutionTier)>[];
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+        compileFailures: compileFailures,
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.setMediaContext(media: 'https://example.com/A.mp4');
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.artCnn,
+        tier: SuperResolutionTier.performance,
+        expectPlaying: true,
+      );
+      await _waitFor(() => backend.requests.length == 1);
+      backend.fail(0);
+      await _waitFor(() => compileFailures.length == 1);
+      expect(compileFailures.single.$2, SuperResolutionMode.off);
+
+      runtime.setMediaContext(media: 'https://example.com/B.mp4');
+      await runtime.onStreamChanged(
+        player,
+        expectPlaying: true,
+        allowAutoPause: true,
+      );
+      await _pump();
+      expect(backend.requests.length, 1, reason: '回退后切流不应重放 ArtCNN');
+      expect(bridge.props['glsl-shaders'], isEmpty);
+      runtime.dispose();
+      await player.dispose();
+    });
+
     test('超时：回调失败并恢复播放，旧结果丢弃', () async {
       final _FakeMpvBridge bridge = _FakeMpvBridge();
       final _FakePrecompileBackend backend = _FakePrecompileBackend();
@@ -1169,6 +1209,50 @@ void main() {
       backend.complete(1);
       await _waitFor(
         () => (bridge.props['glsl-shaders'] ?? '').contains('ArtCNN_C4F32'),
+      );
+      expect(player.state.playing, isTrue);
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('切流/切集：旧结果丢弃，新流重新判断缓存并启动编译', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.setMediaContext(media: 'https://example.com/A.mp4');
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.artCnn,
+        tier: SuperResolutionTier.performance,
+        expectPlaying: true,
+      );
+      await _waitFor(() => backend.requests.length == 1);
+
+      runtime.setMediaContext(media: 'https://example.com/B.mp4');
+      await runtime.onStreamChanged(
+        player,
+        expectPlaying: true,
+        allowAutoPause: true,
+      );
+      await _waitFor(() => backend.requests.length == 2);
+      expect(backend.requests[1].media, 'https://example.com/B.mp4');
+      expect(player.state.playing, isFalse);
+
+      backend.complete(0);
+      await _pump();
+      expect(bridge.props['glsl-shaders'], isEmpty, reason: '旧流结果不能应用到新流');
+
+      backend.complete(1);
+      await _waitFor(
+        () => (bridge.props['glsl-shaders'] ?? '').contains('ArtCNN_C4F16'),
       );
       expect(player.state.playing, isTrue);
       runtime.dispose();
@@ -1684,6 +1768,35 @@ void main() {
       runtime.setMediaContext(media: 'https://example.com/late.mp4');
       await _waitFor(() => backend.requests.length == 1);
       expect(backend.requests.single.media, 'https://example.com/late.mp4');
+      runtime.dispose();
+      await player.dispose();
+    });
+
+    test('取消旧后台编译后 setMediaContext 不启动旧 pending 编译', () async {
+      final _FakeMpvBridge bridge = _FakeMpvBridge();
+      final _FakePrecompileBackend backend = _FakePrecompileBackend();
+      final SuperResolutionRuntime runtime = _makeRuntime(
+        bridge: bridge,
+        backend: backend,
+      );
+      final FakePlatformPlayer platform = FakePlatformPlayer();
+      final Player player = _makePlayer(platform);
+      await player.play();
+      platform.emitVideoSize(1280, 720);
+      runtime.attachPlayer(
+        player,
+        null,
+        mode: SuperResolutionMode.artCnn,
+        tier: SuperResolutionTier.performance,
+        expectPlaying: true,
+      );
+      await _pump();
+      expect(backend.requests, isEmpty);
+
+      runtime.cancelBackgroundCompile();
+      runtime.setMediaContext(media: 'https://example.com/new.mp4');
+      await _pump();
+      expect(backend.requests, isEmpty);
       runtime.dispose();
       await player.dispose();
     });
