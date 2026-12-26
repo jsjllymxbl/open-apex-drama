@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -311,6 +313,243 @@ String shaderCacheDirectoryFor(
   }
   if (normalized.isEmpty) return '';
   return '$normalized/${mode.storageValue}/${tier.storageValue}';
+}
+
+/// 判断持久化 GPU 着色器字节码缓存是否已有当前模式/档位/着色器内容的有效产物。
+typedef ShaderCacheWarmChecker = Future<bool> Function(
+  String cacheDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  List<String> names,
+  String shaderDirectory, {
+  int? width,
+  int? height,
+  String? hwdec,
+});
+
+/// 编译成功后记录当前模式/档位/着色器内容对应的缓存文件清单。
+typedef ShaderCacheWarmMarker = Future<void> Function(
+  String cacheDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  List<String> names,
+  String shaderDirectory, {
+  int? width,
+  int? height,
+  String? hwdec,
+});
+
+const String _mpvShaderCacheHeader = 'mpv shader cache v1\n';
+
+Future<String?> _shaderSetFingerprint(
+  List<String> names,
+  String shaderDirectory,
+) async {
+  try {
+    final BytesBuilder bytes = BytesBuilder(copy: false);
+    bytes.add(utf8.encode('v2\n'));
+    for (final String name in names) {
+      if (name.isEmpty || name.contains('/') || name.contains('\\')) {
+        return null;
+      }
+      final File file = File('$shaderDirectory${Platform.pathSeparator}$name');
+      if (!await file.exists()) return null;
+      bytes.add(utf8.encode('$name\n'));
+      bytes.add(await file.readAsBytes());
+      bytes.addByte(0);
+    }
+    return sha256.convert(bytes.takeBytes()).toString();
+  } catch (_) {
+    return null;
+  }
+}
+
+const int _shaderCacheReadySchema = 1;
+const String _shaderCacheRenderer = 'd3d11';
+
+String _sanitizeMarkerPart(String value) =>
+    value.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '_');
+
+String _warmMarkerSizeKey(int? width, int? height) =>
+    '${width ?? 0}x${height ?? 0}';
+
+String _warmMarkerHwdecKey(String? hwdec) => hwdec ?? '';
+
+bool _isSafeCacheFileName(String name) =>
+    name.isNotEmpty &&
+    !name.contains('/') &&
+    !name.contains('\\') &&
+    !name.contains('..');
+
+String _warmMarkerFileName(
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  String fingerprint, {
+  int? width,
+  int? height,
+  String? hwdec,
+}) {
+  final String size = _warmMarkerSizeKey(width, height);
+  final String hw = _sanitizeMarkerPart(_warmMarkerHwdecKey(hwdec));
+  return 'ready_${mode.storageValue}_${tier.storageValue}_${size}_${hw}_$fingerprint.json';
+}
+
+File _warmMarkerFile({
+  required String cacheDir,
+  required SuperResolutionMode mode,
+  required SuperResolutionTier tier,
+  required String fingerprint,
+  int? width,
+  int? height,
+  String? hwdec,
+}) {
+  final Directory dir = Directory(
+    cacheDir.replaceAll('/', Platform.pathSeparator),
+  );
+  return File(
+    '${dir.path}${Platform.pathSeparator}'
+    '${_warmMarkerFileName(mode, tier, fingerprint, width: width, height: height, hwdec: hwdec)}',
+  );
+}
+
+Future<bool> _hasMpvShaderCacheHeader(File file) async {
+  try {
+    if (await file.length() < _mpvShaderCacheHeader.length) return false;
+    final RandomAccessFile raf = await file.open();
+    try {
+      final List<int> bytes = await raf.read(_mpvShaderCacheHeader.length);
+      return utf8.decode(bytes, allowMalformed: true) == _mpvShaderCacheHeader;
+    } finally {
+      await raf.close();
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<List<String>> _listMpvCacheFiles(Directory cache) async {
+  final List<String> cacheFiles = <String>[];
+  if (!await cache.exists()) return cacheFiles;
+  await for (final FileSystemEntity entity in cache.list()) {
+    if (entity is! File) continue;
+    final String name = entity.path.split(Platform.pathSeparator).last;
+    if (!_isSafeCacheFileName(name)) continue;
+    if (!await _hasMpvShaderCacheHeader(entity)) continue;
+    cacheFiles.add(name);
+  }
+  cacheFiles.sort();
+  return cacheFiles;
+}
+
+Future<bool> defaultShaderCacheWarmChecker(
+  String cacheDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  List<String> names,
+  String shaderDirectory, {
+  int? width,
+  int? height,
+  String? hwdec,
+}) async {
+  try {
+    if (cacheDir.trim().isEmpty) return false;
+    final String? fingerprint = await _shaderSetFingerprint(
+      names,
+      shaderDirectory,
+    );
+    if (fingerprint == null) return false;
+    final File marker = _warmMarkerFile(
+      cacheDir: cacheDir,
+      mode: mode,
+      tier: tier,
+      fingerprint: fingerprint,
+      width: width,
+      height: height,
+      hwdec: hwdec,
+    );
+    if (!await marker.exists()) return false;
+    final Object? decoded = jsonDecode(await marker.readAsString());
+    if (decoded is! Map<String, dynamic>) return false;
+    if (decoded['schema'] != _shaderCacheReadySchema) return false;
+    if (decoded['mode'] != mode.storageValue) return false;
+    if (decoded['tier'] != tier.storageValue) return false;
+    if (decoded['fingerprint'] != fingerprint) return false;
+    if (decoded['width'] != (width ?? 0)) return false;
+    if (decoded['height'] != (height ?? 0)) return false;
+    if (decoded['hwdec'] != (hwdec ?? '')) return false;
+    if (decoded['renderer'] != _shaderCacheRenderer) return false;
+    if (decoded['cacheHeader'] != _mpvShaderCacheHeader.trim()) return false;
+    final Object? files = decoded['files'];
+    if (files is! List || files.isEmpty) return false;
+    final Directory cache = Directory(
+      cacheDir.replaceAll('/', Platform.pathSeparator),
+    );
+    for (final Object? item in files) {
+      if (item is! String || !_isSafeCacheFileName(item)) return false;
+      final File file = File('${cache.path}${Platform.pathSeparator}$item');
+      if (!await file.exists() || !await _hasMpvShaderCacheHeader(file)) {
+        return false;
+      }
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<void> defaultShaderCacheWarmMarker(
+  String cacheDir,
+  SuperResolutionMode mode,
+  SuperResolutionTier tier,
+  List<String> names,
+  String shaderDirectory, {
+  int? width,
+  int? height,
+  String? hwdec,
+}) async {
+  try {
+    if (cacheDir.trim().isEmpty) return;
+    final String? fingerprint = await _shaderSetFingerprint(
+      names,
+      shaderDirectory,
+    );
+    if (fingerprint == null) return;
+    final Directory cache = Directory(
+      cacheDir.replaceAll('/', Platform.pathSeparator),
+    );
+    if (!await cache.exists()) return;
+    final List<String> cacheFiles = await _listMpvCacheFiles(cache);
+    if (cacheFiles.isEmpty) return;
+    cacheFiles.sort();
+    final File marker = _warmMarkerFile(
+      cacheDir: cacheDir,
+      mode: mode,
+      tier: tier,
+      fingerprint: fingerprint,
+      width: width,
+      height: height,
+      hwdec: hwdec,
+    );
+    final Map<String, Object?> payload = <String, Object?>{
+      'schema': _shaderCacheReadySchema,
+      'mode': mode.storageValue,
+      'tier': tier.storageValue,
+      'fingerprint': fingerprint,
+      'width': width ?? 0,
+      'height': height ?? 0,
+      'hwdec': hwdec ?? '',
+      'renderer': _shaderCacheRenderer,
+      'cacheHeader': _mpvShaderCacheHeader.trim(),
+      'files': cacheFiles,
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+    };
+    final File temp = File('${marker.path}.tmp');
+    await temp.writeAsString(jsonEncode(payload), flush: true);
+    if (await marker.exists()) await marker.delete();
+    await temp.rename(marker.path);
+  } catch (_) {
+    // 标记写入失败只会让下次按冷缓存处理，不影响本次超分。
+  }
 }
 
 abstract class SuperResolutionMpvBridge {

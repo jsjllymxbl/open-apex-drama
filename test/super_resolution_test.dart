@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:apexduanju/app_state/playback_prefs.dart';
@@ -584,4 +585,150 @@ void main() {
       await player.dispose();
     });
   });
+
+  group('warm marker 可靠性', () {
+    late Directory tempRoot;
+    late Directory shaderDir;
+    late Directory cacheDir;
+
+    setUp(() {
+      tempRoot = Directory.systemTemp.createTempSync('apex_sr_marker_');
+      shaderDir = Directory('${tempRoot.path}${Platform.pathSeparator}shaders')
+        ..createSync(recursive: true);
+      cacheDir = Directory('${tempRoot.path}${Platform.pathSeparator}cache')
+        ..createSync(recursive: true);
+      File('${shaderDir.path}${Platform.pathSeparator}ArtCNN_C4F16.glsl')
+          .writeAsStringSync('//!DESC ArtCNN C4F16\n');
+    });
+
+    tearDown(() {
+      try {
+        if (tempRoot.existsSync()) {
+          tempRoot.deleteSync(recursive: true);
+        }
+      } catch (_) {
+        // Windows 上偶发文件句柄尚未释放，忽略清理失败。
+      }
+    });
+
+    String cachePath() => cacheDir.path.replaceAll('\\', '/');
+
+    Future<void> writeCacheFile(
+      String name, {
+      String header = 'mpv shader cache v1\n',
+    }) async {
+      File('${cacheDir.path}${Platform.pathSeparator}$name')
+          .writeAsStringSync('${header}payload');
+    }
+
+    Future<void> writeMarker({
+      required int width,
+      required int height,
+      required String hwdec,
+    }) => defaultShaderCacheWarmMarker(
+      cachePath(),
+      SuperResolutionMode.artCnn,
+      SuperResolutionTier.performance,
+      <String>['ArtCNN_C4F16.glsl'],
+      shaderDir.path,
+      width: width,
+      height: height,
+      hwdec: hwdec,
+    );
+
+    List<File> readyFiles() => cacheDir
+        .listSync()
+        .whereType<File>()
+        .where((File file) {
+          final String name = file.path.split(Platform.pathSeparator).last;
+          return name.startsWith('ready_') && name.endsWith('.json');
+        })
+        .toList();
+
+    Future<bool> checkMarker({
+      required int width,
+      required int height,
+      required String hwdec,
+    }) => defaultShaderCacheWarmChecker(
+      cachePath(),
+      SuperResolutionMode.artCnn,
+      SuperResolutionTier.performance,
+      <String>['ArtCNN_C4F16.glsl'],
+      shaderDir.path,
+      width: width,
+      height: height,
+      hwdec: hwdec,
+    );
+
+    test('默认 ready 文件写在缓存目录内并记录指纹、尺寸、hwdec 与缓存文件清单', () async {
+      await writeCacheFile('shader.cache');
+      await writeMarker(width: 2560, height: 1440, hwdec: 'auto');
+      expect(Directory('${cacheDir.path}_warm').existsSync(), isFalse);
+      final List<File> ready = readyFiles();
+      expect(ready, hasLength(1));
+      final Map<String, dynamic> json =
+          jsonDecode(ready.single.readAsStringSync()) as Map<String, dynamic>;
+      expect(json['schema'], 1);
+      expect(json['mode'], 'art_cnn');
+      expect(json['tier'], 'performance');
+      expect(json['width'], 2560);
+      expect(json['height'], 1440);
+      expect(json['hwdec'], 'auto');
+      expect(json['renderer'], 'd3d11');
+      expect(json['cacheHeader'], 'mpv shader cache v1');
+      expect(json['files'], contains('shader.cache'));
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isTrue,
+      );
+    });
+
+    test('分辨率或 hwdec 变化时 ready 失效', () async {
+      await writeCacheFile('shader.cache');
+      await writeMarker(width: 2560, height: 1440, hwdec: 'auto');
+      expect(
+        await checkMarker(width: 3840, height: 2160, hwdec: 'auto'),
+        isFalse,
+      );
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'd3d11va'),
+        isFalse,
+      );
+    });
+
+    test('缓存文件缺失或头部无效时 ready 失效', () async {
+      await writeCacheFile('shader.cache');
+      await writeMarker(width: 2560, height: 1440, hwdec: 'auto');
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isTrue,
+      );
+
+      await writeCacheFile('shader.cache', header: 'not a cache\n');
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isFalse,
+      );
+
+      File('${cacheDir.path}${Platform.pathSeparator}shader.cache')
+          .deleteSync();
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isFalse,
+      );
+    });
+
+    test('损坏的 ready JSON 判定为冷缓存', () async {
+      await writeCacheFile('shader.cache');
+      await writeMarker(width: 2560, height: 1440, hwdec: 'auto');
+      final File ready = readyFiles().single;
+      ready.writeAsStringSync('{not json');
+      expect(
+        await checkMarker(width: 2560, height: 1440, hwdec: 'auto'),
+        isFalse,
+      );
+    });
+
+  });
+
 }
